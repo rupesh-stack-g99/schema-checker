@@ -7,7 +7,7 @@ import json
 import re
 import pandas as pd
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 
 # --- Page Setup & Modern Styling ---
 st.set_page_config(
@@ -24,6 +24,9 @@ st.markdown("""
         footer {visibility: hidden;}
         .centered-header { text-align: center; margin-bottom: 0px; }
         .centered-subheader { text-align: center; font-size: 1.1rem; color: #6c757d; margin-top: 0px; margin-bottom: 15px; }
+        .rr-badge-valid { background-color: #133929; color: #4ade80; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #22c55e; }
+        .rr-badge-warn { background-color: #3f2e10; color: #facc15; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #eab308; }
+        .rr-badge-err { background-color: #45161b; color: #f87171; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #ef4444; }
     </style>
 """, unsafe_allow_html=True)
 
@@ -55,7 +58,7 @@ IGNORE_EXTENSIONS = (
 )
 
 # =====================================================================
-# Validation rule tables
+# Validation rule tables & Google Rich Result Eligibility Mapping
 # req = required (Error) | rec = recommended (Warning) | one_of = at least one needed (Error)
 # =====================================================================
 RULES = {
@@ -79,7 +82,34 @@ RULES = {
     "Article": dict(req=["headline"], rec=["author", "datePublished", "image", "publisher"]),
     "Service": dict(req=["name"], rec=["provider", "areaServed", "description"]),
     "PostalAddress": dict(req=[], rec=["streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry"]),
+    "VideoObject": dict(req=["name", "thumbnailUrl", "uploadDate"], rec=["description", "contentUrl", "duration"]),
+    "Event": dict(req=["name", "startDate", "location"], rec=["description", "image", "offers", "performer"]),
+    "Recipe": dict(req=["name", "image"], rec=["author", "datePublished", "description", "prepTime", "cookTime", "recipeIngredient", "recipeInstructions"]),
+    "HowTo": dict(req=["name", "step"], rec=["description", "image", "totalTime"]),
 }
+
+# Maps schema types to Google Search Rich Result Feature Categories
+RICH_RESULT_FEATURES = {
+    "Product": "🛍️ Product snippets",
+    "ProductGroup": "🛍️ Product snippets",
+    "IndividualProduct": "🛍️ Product snippets",
+    "ProductModel": "🛍️ Product snippets",
+    "FAQPage": "❓ FAQ",
+    "BreadcrumbList": "🧭 Breadcrumbs",
+    "Article": "📰 Articles",
+    "BlogPosting": "📰 Articles",
+    "NewsArticle": "📰 Articles",
+    "LocalBusiness": "📍 Local business",
+    "Organization": "🏢 Organization / Logo",
+    "WebSite": "🔍 Sitelinks search box",
+    "Review": "⭐ Review snippets",
+    "AggregateRating": "⭐ Review snippets",
+    "VideoObject": "🎬 Videos",
+    "Event": "📅 Events",
+    "Recipe": "🍳 Recipes",
+    "HowTo": "🛠️ How-to",
+}
+
 LOCAL_BUSINESS = {"LocalBusiness", "Dentist", "Physician", "MedicalBusiness", "MedicalClinic", "Restaurant", "Store",
                   "HealthAndBeautyBusiness", "BeautySalon", "HairSalon", "DaySpa", "HomeAndConstructionBusiness",
                   "Plumber", "Electrician", "RoofingContractor", "GeneralContractor", "LegalService", "Attorney",
@@ -90,11 +120,9 @@ ORG_TYPES = {"Organization", "Corporation", "NGO"}
 PRODUCT_TYPES = {"Product", "ProductGroup", "IndividualProduct", "ProductModel"}
 AVAILABILITY = {"InStock", "OutOfStock", "PreOrder", "BackOrder", "Discontinued", "InStoreOnly",
                 "LimitedAvailability", "OnlineOnly", "PreSale", "SoldOut", "MadeToOrder"}
-DATE_PROPS = ("datePublished", "dateModified", "priceValidUntil", "uploadDate", "validFrom")
+DATE_PROPS = ("datePublished", "dateModified", "priceValidUntil", "uploadDate", "validFrom", "startDate", "endDate")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$")
-# Types that legitimately appear many times at top level
 DUP_EXEMPT = {"Review", "ListItem", "Question", "Answer", "ImageObject", "Offer", "Rating", "PostalAddress"}
-# Types that should normally appear once per page
 SINGLETON = {"Organization", "LocalBusiness", "WebSite", "WebPage", "BreadcrumbList", "FAQPage", "Article"}
 
 # --- Helper Functions ---
@@ -157,7 +185,6 @@ def extract_urls_from_sitemaps(base_url, discovered_sitemaps):
 # Parsing helpers
 # =====================================================================
 def clean_and_parse_json(raw):
-    """Try raw JSON first, then strip full-line // comments and trailing commas."""
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -201,6 +228,23 @@ def identity(n):
     d = n["data"]
     return str(scalar(d.get("@id")) or scalar(d.get("url")) or scalar(d.get("name")) or canon(d))
 
+def format_prop_preview(v):
+    """Formats property values cleanly like Google Rich Results Test's property inspector."""
+    if isinstance(v, dict):
+        t = v.get("@type") or v.get("type")
+        label = scalar(v.get("name") or v.get("headline") or v.get("text") or v.get("@id") or v.get("url"))
+        if t:
+            t_str = ", ".join(short(x) for x in as_list(t))
+            return f"[{t_str}] {label}" if label else f"[{t_str}] (Nested Object)"
+        return json.dumps(v, ensure_ascii=False)[:140]
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        if all(not isinstance(i, (dict, list)) for i in v):
+            return ", ".join(str(i) for i in v)[:160]
+        return f"{len(v)} items ({format_prop_preview(v[0])}...)"
+    return str(v)
+
 def normalize_microdata(item):
     if isinstance(item, dict):
         if "type" in item and "properties" in item:
@@ -213,23 +257,32 @@ def normalize_microdata(item):
         return [normalize_microdata(i) for i in item]
     return item
 
-def collect_nodes(data, source, out, parent=None, top=True):
-    """Flatten every typed entity (any depth) into `out`, remembering parent + whether it is top-level."""
+def collect_nodes(data, source, out, parent=None, top=True, via_prop=None, block_idx=1):
+    """Flatten every typed entity (any depth) into `out`, tracking hierarchy & parent property."""
     if isinstance(data, list):
         for i in data:
-            collect_nodes(i, source, out, parent, top)
+            collect_nodes(i, source, out, parent, top, via_prop, block_idx)
     elif isinstance(data, dict):
         if "@graph" in data:
-            collect_nodes(data["@graph"], source, out, None, True)
+            collect_nodes(data["@graph"], source, out, None, True, None, block_idx)
         types = [short(t) for t in as_list(data.get("@type") or data.get("type")) if isinstance(t, str)]
         idx = parent
         if types:
-            out.append({"idx": len(out), "types": types, "data": data, "parent": parent, "top": top, "source": source})
+            out.append({
+                "idx": len(out),
+                "types": types,
+                "data": data,
+                "parent": parent,
+                "via_prop": via_prop,
+                "top": top,
+                "source": source,
+                "block_idx": block_idx
+            })
             idx = len(out) - 1
         for k, v in data.items():
             if k in ("@graph", "@context"): continue
             if isinstance(v, (dict, list)):
-                collect_nodes(v, source, out, idx, False)
+                collect_nodes(v, source, out, idx, False, k, block_idx)
 
 def rule_key(types):
     for t in types:
@@ -239,14 +292,23 @@ def rule_key(types):
         if t in ORG_TYPES: return "Organization"
     return None
 
-def issue(sev, typ, prop, msg):
-    return {"Severity": sev, "Schema Type": typ, "Property": prop, "Message": msg}
+def rich_result_category(types):
+    for t in types:
+        if t in RICH_RESULT_FEATURES:
+            return RICH_RESULT_FEATURES[t]
+        if t in LOCAL_BUSINESS:
+            return "📍 Local business"
+    return None
+
+def issue(sev, typ, prop, msg, node_idx=None):
+    return {"Severity": sev, "Schema Type": typ, "Property": prop, "Message": msg, "node_idx": node_idx}
 
 # =====================================================================
 # Validation: properties + values for a single node
 # =====================================================================
 def validate_node(n, nodes):
     d, T = n["data"], n["types"][0]
+    n_idx = n["idx"]
     key = rule_key(n["types"])
     rule = RULES.get(key, {})
     I, missing_req, missing_rec = [], [], []
@@ -256,41 +318,41 @@ def validate_node(n, nodes):
             if key == "Offer" and p == "price" and has_value(d.get("priceSpecification")):
                 continue
             missing_req.append(p)
-            I.append(issue("Error", T, p, f"Required property '{p}' is missing or empty"))
+            I.append(issue("Error", T, p, f"Missing field '{p}' (Required)", n_idx))
     for group in rule.get("one_of", []):
         if not any(has_value(d.get(p)) for p in group):
             missing_req.append(" | ".join(group))
-            I.append(issue("Error", T, " / ".join(group), f"At least one of [{', '.join(group)}] is required"))
+            I.append(issue("Error", T, " / ".join(group), f"Either {', '.join(group)} should be specified", n_idx))
     for p in rule.get("rec", []):
         if not has_value(d.get(p)):
             missing_rec.append(p)
-            I.append(issue("Warning", T, p, f"Recommended property '{p}' is missing"))
+            I.append(issue("Warning", T, p, f"Missing field '{p}' (Recommended)", n_idx))
 
     # URL-like values
     for p in ("url", "logo", "sameAs", "image"):
         for v in as_list(d.get(p)):
             if isinstance(v, str) and v.strip() and not v.strip().lower().startswith(("http://", "https://")):
-                I.append(issue("Warning", T, p, f"'{p}' should be an absolute URL (found '{v[:60]}')"))
+                I.append(issue("Warning", T, p, f"'{p}' should be an absolute URL (found '{v[:60]}')", n_idx))
     # Dates
     for p in DATE_PROPS:
         v = scalar(d.get(p))
         if isinstance(v, str) and v.strip() and not DATE_RE.match(v.strip()):
-            I.append(issue("Warning", T, p, f"'{p}' is not valid ISO 8601 (found '{v[:40]}')"))
+            I.append(issue("Warning", T, p, f"Invalid datetime format in '{p}' (found '{v[:40]}')", n_idx))
 
     # Offer / price validation
     if key in ("Offer", "AggregateOffer"):
         for p in ("price", "lowPrice", "highPrice"):
             if has_value(d.get(p)):
                 if to_float(d.get(p)) is None:
-                    I.append(issue("Error", T, p, f"'{p}' must be numeric (found '{str(scalar(d.get(p)))[:30]}')"))
+                    I.append(issue("Error", T, p, f"Invalid floating point number in '{p}' (found '{str(scalar(d.get(p)))[:30]}')", n_idx))
                 elif "," in str(scalar(d.get(p))):
-                    I.append(issue("Warning", T, p, f"'{p}' should not contain thousands separators"))
+                    I.append(issue("Warning", T, p, f"'{p}' should not contain thousands separators", n_idx))
         cur = scalar(d.get("priceCurrency"))
         if cur and not re.fullmatch(r"[A-Z]{3}", str(cur).strip()):
-            I.append(issue("Error", T, "priceCurrency", f"'{cur}' is not a 3-letter ISO 4217 code (e.g. USD)"))
+            I.append(issue("Error", T, "priceCurrency", f"Invalid currency code '{cur}' (expected ISO 4217 e.g. USD)", n_idx))
         av = scalar(d.get("availability"))
         if av and short(av) not in AVAILABILITY:
-            I.append(issue("Warning", T, "availability", f"'{short(av)}' is not a recognised schema.org ItemAvailability value"))
+            I.append(issue("Warning", T, "availability", f"Invalid enumeration value '{short(av)}' for 'availability'", n_idx))
 
     # Rating / AggregateRating validation
     if key in ("AggregateRating", "Rating"):
@@ -300,21 +362,21 @@ def validate_node(n, nodes):
         if has_value(d.get("ratingValue")):
             rv = to_float(d.get("ratingValue"))
             if rv is None:
-                I.append(issue("Error", T, "ratingValue", "ratingValue must be numeric"))
+                I.append(issue("Error", T, "ratingValue", "ratingValue must be numeric", n_idx))
             elif not (worst <= rv <= best):
-                I.append(issue("Error", T, "ratingValue", f"ratingValue {rv:g} is outside the range {worst:g}–{best:g}"))
+                I.append(issue("Error", T, "ratingValue", f"ratingValue {rv:g} is out of range ({worst:g}–{best:g})", n_idx))
         if key == "AggregateRating":
             for p in ("ratingCount", "reviewCount"):
                 if has_value(d.get(p)):
                     c = to_float(d.get(p))
                     if c is None or c <= 0 or c != int(c):
-                        I.append(issue("Error", T, p, f"'{p}' must be a positive whole number"))
+                        I.append(issue("Error", T, p, f"'{p}' must be a positive integer", n_idx))
             parent = nodes[n["parent"]] if n["parent"] is not None else None
             if parent and rule_key(parent["types"]) in ("LocalBusiness", "Organization"):
                 I.append(issue("Warning", T, "aggregateRating",
-                               f"Attached to {parent['types'][0]}: self-serving reviews are not eligible for Google star snippets"))
+                               f"Attached to {parent['types'][0]}: self-serving reviews are ineligible for Google review snippets", n_idx))
             if parent is None and not has_value(d.get("itemReviewed")):
-                I.append(issue("Warning", T, "itemReviewed", "Top-level AggregateRating without itemReviewed (orphaned rating)"))
+                I.append(issue("Warning", T, "itemReviewed", "Missing field 'itemReviewed' on top-level AggregateRating", n_idx))
     return I, missing_req, missing_rec
 
 # =====================================================================
@@ -332,11 +394,12 @@ def find_duplicates(nodes):
             same = len({canon(x["data"]) for x in g}) == 1
             srcs = ", ".join(sorted({x["source"] for x in g}))
             I.append(issue("Error" if same else "Warning", t, "(duplicate)",
-                           f"{len(g)}× {t} share identity '{ident[:50]}' – {'identical' if same else 'different'} content; sources: {srcs}"))
+                           f"{len(g)}× {t} share identity '{ident[:50]}' – {'identical' if same else 'different'} content; sources: {srcs}",
+                           g[0]["idx"]))
     for t in SINGLETON:
         gs = [g for (tt, _), g in groups.items() if tt == t]
         if len(gs) > 1:
-            I.append(issue("Warning", t, "(multiple)", f"{len(gs)} different {t} entities on one page (usually plugin/theme conflict)"))
+            I.append(issue("Warning", t, "(multiple)", f"{len(gs)} separate {t} entities detected on page (possible plugin conflict)", gs[0][0]["idx"]))
 
     ar_by_parent = {}
     for n in nodes:
@@ -345,7 +408,7 @@ def find_duplicates(nodes):
     for pidx, g in ar_by_parent.items():
         if len(g) > 1:
             I.append(issue("Error", "AggregateRating", "(duplicate)",
-                           f"{len(g)} AggregateRating nodes on the same {nodes[pidx]['types'][0]}"))
+                           f"{len(g)} AggregateRating nodes nested inside {nodes[pidx]['types'][0]}", pidx))
     return I
 
 # --- Main Schema Inspection Engine ---
@@ -360,24 +423,57 @@ def analyze_schema(html, url):
             continue
         parsed = clean_and_parse_json(raw)
         if parsed is None:
-            issues.append(issue("Error", "JSON-LD", f"block #{i}", "Invalid JSON – block cannot be parsed"))
+            issues.append(issue("Error", "JSON-LD", f"block #{i}", "Syntax error: Invalid JSON – block cannot be parsed"))
+            raw_blocks.append({"source": f"JSON-LD #{i} (Syntax Error)", "raw_text": raw, "payload": None})
             continue
-        raw_blocks.append({"source": f"JSON-LD #{i}", "payload": parsed})
-        collect_nodes(parsed, "JSON-LD", nodes)
+        pretty_json = json.dumps(parsed, indent=2, ensure_ascii=False)
+        raw_blocks.append({"source": f"JSON-LD #{i}", "raw_text": pretty_json, "payload": parsed})
+        collect_nodes(parsed, f"JSON-LD #{i}", nodes, block_idx=i)
 
     try:
         md = extruct.extract(html, base_url=url, syntaxes=['microdata'])
         for idx, item in enumerate(md.get('microdata', []), 1):
             norm = normalize_microdata(item)
-            raw_blocks.append({"source": f"Microdata #{idx}", "payload": norm})
-            collect_nodes(norm, "Microdata", nodes)
+            pretty_md = json.dumps(norm, indent=2, ensure_ascii=False)
+            raw_blocks.append({"source": f"Microdata #{idx}", "raw_text": pretty_md, "payload": norm})
+            collect_nodes(norm, f"Microdata #{idx}", nodes, block_idx=idx)
     except Exception:
         pass
 
     node_rows = []
+    node_issues_map = {n["idx"]: [] for n in nodes}
+
     for n in nodes:
         node_issues, mreq, mrec = validate_node(n, nodes)
         issues.extend(node_issues)
+        node_issues_map[n["idx"]].extend(node_issues)
+
+        # Build property-level key-value inspection list (like Google Rich Results Test)
+        prop_details = []
+        for k, v in n["data"].items():
+            if has_value(v):
+                prop_details.append({
+                    "Property": k,
+                    "Value": format_prop_preview(v),
+                    "Status": "✅ Present"
+                })
+        for req_p in mreq:
+            prop_details.append({
+                "Property": req_p,
+                "Value": "—",
+                "Status": "❌ Missing (Required)"
+            })
+        for rec_p in mrec:
+            prop_details.append({
+                "Property": rec_p,
+                "Value": "—",
+                "Status": "⚠️ Missing (Recommended)"
+            })
+
+        n["prop_details"] = prop_details
+        n["missing_req"] = mreq
+        n["missing_rec"] = mrec
+
         node_rows.append({
             "Schema Type": ", ".join(n["types"]),
             "Source": n["source"],
@@ -389,12 +485,54 @@ def analyze_schema(html, url):
 
     dup_issues = find_duplicates(nodes)
     issues.extend(dup_issues)
+    for di in dup_issues:
+        if di.get("node_idx") is not None and di["node_idx"] in node_issues_map:
+            node_issues_map[di["node_idx"]].append(di)
 
-    # Product & AggregateRating detection
+    # Compute descendant errors/warnings per node so parent items reflect child errors (just like Google RRT)
+    children_map = {n["idx"]: [] for n in nodes}
+    for n in nodes:
+        if n["parent"] is not None and n["parent"] in children_map:
+            children_map[n["parent"]].append(n["idx"])
+
+    def get_subtree_issues(idx):
+        res = list(node_issues_map.get(idx, []))
+        for c_idx in children_map.get(idx, []):
+            res.extend(get_subtree_issues(c_idx))
+        return res
+
+    rich_items = []
+    for n in nodes:
+        sub_issues = get_subtree_issues(n["idx"])
+        err_c = sum(1 for x in sub_issues if x["Severity"] == "Error")
+        warn_c = sum(1 for x in sub_issues if x["Severity"] == "Warning")
+        n["own_issues"] = node_issues_map[n["idx"]]
+        n["subtree_errors"] = err_c
+        n["subtree_warnings"] = warn_c
+
+        rr_cat = rich_result_category(n["types"])
+        if rr_cat:
+            item_name = scalar(n["data"].get("name") or n["data"].get("headline") or n["data"].get("url")) or f"Unnamed {n['types'][0]}"
+            status_label = "❌ Invalid" if err_c > 0 else ("⚠️ Valid with warnings" if warn_c > 0 else "✅ Valid")
+            rich_items.append({
+                "node_idx": n["idx"],
+                "feature": rr_cat,
+                "type": ", ".join(n["types"]),
+                "name": str(item_name)[:80],
+                "status": status_label,
+                "errors": err_c,
+                "warnings": warn_c,
+                "source": n["source"],
+            })
+
+    # Clean internal node_idx from flat issue list for CSV/DataFrame display
+    clean_issues = [{k: v for k, v in i.items() if k != "node_idx"} for i in issues]
+
     products = [n for n in nodes if PRODUCT_TYPES & set(n["types"])]
     ratings = [n for n in nodes if "AggregateRating" in n["types"]]
     if products and not ratings:
-        issues.append(issue("Warning", "Product", "aggregateRating", "Product schema found but no AggregateRating anywhere on the page"))
+        clean_issues.append({"Severity": "Warning", "Schema Type": "Product", "Property": "aggregateRating",
+                             "Message": "Product schema found but no AggregateRating anywhere on the page"})
 
     rating_txt = "—"
     if ratings:
@@ -409,10 +547,13 @@ def analyze_schema(html, url):
         "product": f"✅ Yes ({len(products)})" if products else "—",
         "rating": rating_txt,
         "dups": len(dup_issues),
-        "errors": sum(1 for i in issues if i["Severity"] == "Error"),
-        "warnings": sum(1 for i in issues if i["Severity"] == "Warning"),
-        "issues": issues,
+        "errors": sum(1 for i in clean_issues if i["Severity"] == "Error"),
+        "warnings": sum(1 for i in clean_issues if i["Severity"] == "Warning"),
+        "issues": clean_issues,
         "nodes": node_rows,
+        "rich_nodes": nodes,
+        "children_map": children_map,
+        "rich_items": rich_items,
         "raw_blocks": raw_blocks,
     }
 
@@ -426,7 +567,8 @@ def check_schema_robustly(url):
     base = {
         "product": "—", "rating": "—", "dups": 0,
         "errors": 0, "warnings": 0, "issues": [],
-        "nodes": [], "raw_blocks": []
+        "nodes": [], "rich_nodes": [], "children_map": {},
+        "rich_items": [], "raw_blocks": []
     }
     try:
         response = scraper.get(url, headers=headers, timeout=15)
@@ -439,13 +581,56 @@ def check_schema_robustly(url):
         result = analyze_schema(response.text, url)
         if result["types"]:
             return {**result, "status": "✅ Valid Schema", "info": ", ".join(result["types"])}
-        # Nothing parsed – still report broken JSON-LD blocks if any
         return {**result, "status": "❌ Missing", "info": "No Schema Found (Checked JSON-LD & Microdata)"}
 
     except requests.exceptions.Timeout:
         return {**base, "status": "⚠️ Error", "info": "Connection Timeout"}
     except Exception as e:
         return {**base, "status": "⚠️ Error", "info": f"Failed to Fetch ({str(e)})"}
+
+# =====================================================================
+# Recursive Entity Tree Renderer (Mirrors Google Rich Results Test)
+# =====================================================================
+def render_entity_tree(node_idx, all_nodes, children_map, depth=0):
+    n = all_nodes[node_idx]
+    t_label = ", ".join(n["types"])
+    item_title = scalar(n["data"].get("name") or n["data"].get("headline") or n["data"].get("@id") or n["data"].get("url"))
+    via = f"`{n['via_prop']}` → " if n.get("via_prop") else ""
+
+    err_c = n.get("subtree_errors", 0)
+    warn_c = n.get("subtree_warnings", 0)
+    status_icon = "❌" if err_c > 0 else ("⚠️" if warn_c > 0 else "✅")
+    count_tag = ""
+    if err_c or warn_c:
+        parts = []
+        if err_c: parts.append(f"{err_c} error{'s' if err_c > 1 else ''}")
+        if warn_c: parts.append(f"{warn_c} warning{'s' if warn_c > 1 else ''}")
+        count_tag = f" ({', '.join(parts)})"
+
+    header = f"{status_icon} {via}**{t_label}**"
+    if item_title:
+        header += f" — _{str(item_title)[:65]}_"
+    header += f"  `[{n['source']}]`{count_tag}"
+
+    with st.expander(header, expanded=(depth == 0)):
+        # Node-specific issues banner
+        for iss in n.get("own_issues", []):
+            if iss["Severity"] == "Error":
+                st.error(f"**Error (`{iss['Property']}`):** {iss['Message']}")
+            else:
+                st.warning(f"**Warning (`{iss['Property']}`):** {iss['Message']}")
+
+        # Property Key-Value Table
+        prop_df = pd.DataFrame(n.get("prop_details", []))
+        if not prop_df.empty:
+            st.dataframe(prop_df, use_container_width=True, hide_index=True)
+
+        # Render nested child entities recursively
+        child_indices = children_map.get(node_idx, [])
+        if child_indices:
+            st.markdown("**Nested Entities:**")
+            for c_idx in child_indices:
+                render_entity_tree(c_idx, all_nodes, children_map, depth + 1)
 
 # =====================================================================
 # Results rendering (reads from session_state so filters don't reset the scan)
@@ -487,10 +672,10 @@ def render_results(scan):
         )
 
         st.markdown("---")
-        st.subheader("🔎 Detailed Breakdown by URL")
+        st.subheader("🔎 Rich Results & Structured Data Inspector (Per URL)")
 
         filter_col1, filter_col2 = st.columns([2, 1])
-        url_search = filter_col1.text_input("Filter URLs", placeholder="Search path or slug (e.g., /services/ or /contact/)...")
+        url_search = filter_col1.text_input("Filter URLs", placeholder="Search path or slug (e.g., /services/ or /product/)...")
         status_filter = filter_col2.selectbox("Filter by Status", ["All Pages", "✅ Valid Schema", "❌ Missing", "⚠️ Protected / Error"])
 
         matched_pages = 0
@@ -510,37 +695,71 @@ def render_results(scan):
             page_data = details_map.get(page_url, {})
             err_cnt = row["Errors"]
             warn_cnt = row["Warnings"]
-            badge_summary = f"{page_status}  |  Types: {row['Detected Types / Metadata']}  |  Errors: {err_cnt}, Warnings: {warn_cnt}"
+            rich_items = page_data.get("rich_items", [])
+            valid_rr_count = sum(1 for item in rich_items if item["errors"] == 0)
+
+            badge_summary = (
+                f"{page_status}  |  Rich Items: {valid_rr_count}/{len(rich_items)} valid  |  "
+                f"Errors: {err_cnt}, Warnings: {warn_cnt}"
+            )
 
             with st.expander(f"**{page_url}** — {badge_summary}", expanded=False):
-                st.markdown(f"**Live Endpoint:** [{page_url}]({page_url})")
+                # Top Action Bar (Live URL + Google Rich Results Test Link)
+                google_rrt_link = f"https://search.google.com/test/rich-results?url={quote(page_url, safe='')}"
+                top_l, top_r = st.columns([3, 1])
+                top_l.markdown(f"**Tested URL:** [{page_url}]({page_url})")
+                top_r.markdown(f"[🔗 Open in Google Rich Results Test]({google_rrt_link})")
 
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("Product Schema", row["Product Schema"])
-                c2.metric("AggregateRating", row["AggregateRating"])
-                c3.metric("Errors", err_cnt)
-                c4.metric("Warnings", warn_cnt)
-
-                page_issues = page_data.get("issues", [])
-                if page_issues:
-                    st.markdown("##### 🧪 Validation Issues")
-                    st.dataframe(pd.DataFrame(page_issues), use_container_width=True, hide_index=True)
-                elif page_status == "✅ Valid Schema":
-                    st.success("All detected schema nodes passed validation without errors or warnings.")
+                # Summary Banner
+                if page_status == "❌ Missing":
+                    st.error("No structured data items detected on this page.")
+                elif page_status.startswith("⚠️"):
+                    st.warning(f"Page could not be audited: {row['Detected Types / Metadata']}")
                 else:
-                    st.warning(f"Status: {row['Detected Types / Metadata']}")
+                    if err_cnt == 0 and warn_cnt == 0:
+                        st.success(f"✅ All {len(page_data.get('rich_nodes', []))} detected structured data items are valid.")
+                    elif err_cnt == 0:
+                        st.warning(f"⚠️ Valid with {warn_cnt} warning(s) across {len(page_data.get('rich_nodes', []))} detected item(s).")
+                    else:
+                        st.error(f"❌ {err_cnt} critical error(s) and {warn_cnt} warning(s) detected — invalid items are not eligible for Google Rich Results.")
 
-                page_nodes = page_data.get("nodes", [])
-                if page_nodes:
-                    st.markdown("##### 🧩 Extracted Entities & Properties")
-                    st.dataframe(pd.DataFrame(page_nodes), use_container_width=True, hide_index=True)
+                # 1. Detected Rich Result Features (Google RRT Style Cards)
+                if rich_items:
+                    st.markdown("##### 🏆 Eligible Google Rich Result Features")
+                    rr_df = pd.DataFrame(rich_items)[["feature", "type", "name", "status", "errors", "warnings", "source"]]
+                    rr_df.columns = ["Rich Result Feature", "Schema Type", "Entity Name", "Eligibility Status", "Errors", "Warnings", "Source"]
+                    st.dataframe(rr_df, use_container_width=True, hide_index=True)
 
+                # 2. Sub-tabs for Entity Tree vs. Raw Code & Issues (Side-by-Side / Tabbed Inspector)
+                all_nodes = page_data.get("rich_nodes", [])
+                children_map = page_data.get("children_map", {})
                 raw_blocks = page_data.get("raw_blocks", [])
-                if raw_blocks:
-                    st.markdown("##### 📄 Raw Structured Data Payload")
-                    for block in raw_blocks:
-                        st.caption(f"Source: {block['source']}")
-                        st.json(block["payload"], expanded=False)
+                page_issues = page_data.get("issues", [])
+
+                if all_nodes or raw_blocks:
+                    sub_t1, sub_t2, sub_t3 = st.tabs([
+                        f"🌳 Detected Items & Properties ({len(all_nodes)})",
+                        f"📄 Source Code & Line Numbers ({len(raw_blocks)})",
+                        f"🚨 All Page Issues ({len(page_issues)})"
+                    ])
+
+                    with sub_t1:
+                        top_level_indices = [n["idx"] for n in all_nodes if n["top"]]
+                        if not top_level_indices:
+                            top_level_indices = [n["idx"] for n in all_nodes if n["parent"] is None]
+                        for root_idx in top_level_indices:
+                            render_entity_tree(root_idx, all_nodes, children_map, depth=0)
+
+                    with sub_t2:
+                        for block in raw_blocks:
+                            st.markdown(f"**{block['source']}**")
+                            st.code(block["raw_text"], language="json", line_numbers=True)
+
+                    with sub_t3:
+                        if page_issues:
+                            st.dataframe(pd.DataFrame(page_issues), use_container_width=True, hide_index=True)
+                        else:
+                            st.success("Zero errors or warnings on this page.")
 
         if matched_pages == 0:
             st.info("No URLs match the active filter criteria.")
