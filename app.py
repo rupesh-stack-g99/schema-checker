@@ -24,9 +24,6 @@ st.markdown("""
         footer {visibility: hidden;}
         .centered-header { text-align: center; margin-bottom: 0px; }
         .centered-subheader { text-align: center; font-size: 1.1rem; color: #6c757d; margin-top: 0px; margin-bottom: 15px; }
-        .rr-badge-valid { background-color: #133929; color: #4ade80; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #22c55e; }
-        .rr-badge-warn { background-color: #3f2e10; color: #facc15; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #eab308; }
-        .rr-badge-err { background-color: #45161b; color: #f87171; padding: 3px 10px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; border: 1px solid #ef4444; }
     </style>
 """, unsafe_allow_html=True)
 
@@ -59,7 +56,6 @@ IGNORE_EXTENSIONS = (
 
 # =====================================================================
 # Validation rule tables & Google Rich Result Eligibility Mapping
-# req = required (Error) | rec = recommended (Warning) | one_of = at least one needed (Error)
 # =====================================================================
 RULES = {
     "Product": dict(req=["name"], rec=["image", "description", "sku", "brand", "offers"],
@@ -88,7 +84,6 @@ RULES = {
     "HowTo": dict(req=["name", "step"], rec=["description", "image", "totalTime"]),
 }
 
-# Maps schema types to Google Search Rich Result Feature Categories
 RICH_RESULT_FEATURES = {
     "Product": "🛍️ Product snippets",
     "ProductGroup": "🛍️ Product snippets",
@@ -182,7 +177,7 @@ def extract_urls_from_sitemaps(base_url, discovered_sitemaps):
     return sorted(list(set(urls)))
 
 # =====================================================================
-# Parsing helpers
+# Parsing & @id Resolution Helpers
 # =====================================================================
 def clean_and_parse_json(raw):
     try:
@@ -217,7 +212,7 @@ def to_float(v):
     v = scalar(v)
     if v is None: return None
     try:
-        return float(str(v).strip())
+        return float(str(v).replace(",", "").strip())
     except ValueError:
         return None
 
@@ -228,9 +223,33 @@ def identity(n):
     d = n["data"]
     return str(scalar(d.get("@id")) or scalar(d.get("url")) or scalar(d.get("name")) or canon(d))
 
-def format_prop_preview(v):
-    """Formats property values cleanly like Google Rich Results Test's property inspector."""
+def normalize_id_ref(ref_str, page_url):
+    """Normalizes relative fragment @ids like '#organization' against the page URL."""
+    s = ref_str.strip()
+    if s.startswith("#"):
+        return page_url.split("#")[0].rstrip("/") + s
+    return s.rstrip("/")
+
+def is_id_reference_stub(obj):
+    """True when a dict is a pure @id pointer like {'@id': 'https://.../#org'} without @type."""
+    if not isinstance(obj, dict):
+        return False
+    keys = set(obj.keys())
+    return "@id" in keys and "@type" not in keys and "type" not in keys and len(keys) <= 2
+
+def format_prop_preview(v, id_index=None, page_url=""):
+    """Formats property values cleanly, resolving @id graph pointers if present."""
     if isinstance(v, dict):
+        if is_id_reference_stub(v):
+            raw_id = str(v["@id"])
+            norm_id = normalize_id_ref(raw_id, page_url)
+            target = (id_index or {}).get(norm_id) or (id_index or {}).get(raw_id)
+            if target:
+                t_str = ", ".join(target["types"])
+                label = scalar(target["data"].get("name") or target["data"].get("headline") or target["data"].get("url"))
+                return f"🔗 Resolved @id → [{t_str}] {label or raw_id}"
+            return f"⚠️ Unresolved @id → {raw_id}"
+
         t = v.get("@type") or v.get("type")
         label = scalar(v.get("name") or v.get("headline") or v.get("text") or v.get("@id") or v.get("url"))
         if t:
@@ -242,7 +261,9 @@ def format_prop_preview(v):
             return "[]"
         if all(not isinstance(i, (dict, list)) for i in v):
             return ", ".join(str(i) for i in v)[:160]
-        return f"{len(v)} items ({format_prop_preview(v[0])}...)"
+        previews = [format_prop_preview(i, id_index, page_url) for i in v[:2]]
+        suffix = f" (+{len(v) - 2} more)" if len(v) > 2 else ""
+        return f"{len(v)} items: " + " | ".join(previews) + suffix
     return str(v)
 
 def normalize_microdata(item):
@@ -258,7 +279,6 @@ def normalize_microdata(item):
     return item
 
 def collect_nodes(data, source, out, parent=None, top=True, via_prop=None, block_idx=1):
-    """Flatten every typed entity (any depth) into `out`, tracking hierarchy & parent property."""
     if isinstance(data, list):
         for i in data:
             collect_nodes(i, source, out, parent, top, via_prop, block_idx)
@@ -304,9 +324,159 @@ def issue(sev, typ, prop, msg, node_idx=None):
     return {"Severity": sev, "Schema Type": typ, "Property": prop, "Message": msg, "node_idx": node_idx}
 
 # =====================================================================
-# Validation: properties + values for a single node
+# Visible Page Text Extraction & Content Consistency Auditor
 # =====================================================================
-def validate_node(n, nodes):
+def extract_visible_page_context(soup):
+    """Extracts clean visible body text, H1s, and title while ignoring script/style tags."""
+    clean_soup = BeautifulSoup(str(soup), 'html.parser')
+    for tag in clean_soup(["script", "style", "noscript", "template", "svg"]):
+        tag.decompose()
+
+    title_txt = clean_soup.title.get_text(" ", strip=True) if clean_soup.title else ""
+    h1_texts = [h.get_text(" ", strip=True) for h in clean_soup.find_all("h1") if h.get_text(strip=True)]
+    raw_visible = clean_soup.get_text(separator=" ", strip=True)
+    normalized_visible = re.sub(r"\s+", " ", raw_visible).strip()
+    digits_only_visible = re.sub(r"[^\d.]", " ", normalized_visible)
+
+    return {
+        "title": title_txt,
+        "h1": " | ".join(h1_texts),
+        "text": normalized_visible,
+        "text_lower": normalized_visible.lower(),
+        "digits_text": digits_only_visible,
+    }
+
+def check_visible_content_alignment(nodes, page_ctx, page_url):
+    """Verifies that schema names, prices, and ratings actually appear in visible page content."""
+    checks = []
+    content_issues = []
+    vis_lower = page_ctx["text_lower"]
+    vis_raw = page_ctx["text"]
+
+    # Helper to prevent duplicate checks for identical (type, prop, value) tuples
+    seen = set()
+
+    for n in nodes:
+        T = n["types"][0]
+        d = n["data"]
+        n_idx = n["idx"]
+
+        # 1. Name / Headline Check (for primary rich result entities)
+        if rule_key(n["types"]) in ("Product", "Article", "LocalBusiness", "Organization", "Service", "Event", "Recipe", "HowTo", "VideoObject"):
+            name_val = scalar(d.get("headline") if T in ARTICLE_TYPES else d.get("name"))
+            if isinstance(name_val, str) and len(name_val.strip()) >= 3:
+                clean_name = re.sub(r"\s+", " ", name_val).strip()
+                sig = (T, "name/headline", clean_name.lower())
+                if sig not in seen:
+                    seen.add(sig)
+                    matched = clean_name.lower() in vis_lower
+                    # Also check partial word overlap (>= 80% of significant words) for minor punctuation differences
+                    if not matched:
+                        words = [w for w in re.findall(r"\w+", clean_name.lower()) if len(w) > 2]
+                        if words and sum(1 for w in words if w in vis_lower) / len(words) >= 0.85:
+                            matched = True
+
+                    checks.append({
+                        "Entity": T,
+                        "Field": "headline" if T in ARTICLE_TYPES else "name",
+                        "Schema Value": clean_name[:90],
+                        "Page Match": "✅ Visible on page" if matched else "⚠️ Not found in visible text",
+                        "Context": f"H1: {page_ctx['h1'][:60]}" if page_ctx["h1"] else f"Title: {page_ctx['title'][:60]}"
+                    })
+                    if not matched:
+                        content_issues.append(issue(
+                            "Warning", T, "name",
+                            f"Schema name '{clean_name[:50]}' does not appear in visible page text (Google guidelines require visible parity)",
+                            n_idx
+                        ))
+
+        # 2. Offer / Price Check
+        if rule_key(n["types"]) in ("Offer", "AggregateOffer"):
+            for p_field in ("price", "lowPrice", "highPrice"):
+                raw_p = scalar(d.get(p_field))
+                p_num = to_float(raw_p)
+                if p_num is not None:
+                    sig = ("Offer", p_field, p_num)
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+
+                    # Match integer form (e.g. 199), exact decimal (199.00), or comma-formatted (1,299)
+                    candidates = {
+                        str(raw_p).strip(),
+                        f"{p_num:g}",
+                        f"{p_num:.2f}",
+                        f"{int(p_num):,}" if p_num == int(p_num) else f"{p_num:,.2f}",
+                    }
+                    matched = any(re.search(rf"(?<!\d){re.escape(c)}(?!\d)", vis_raw) for c in candidates if c)
+                    cur = scalar(d.get("priceCurrency")) or ""
+
+                    checks.append({
+                        "Entity": T,
+                        "Field": p_field,
+                        "Schema Value": f"{cur} {raw_p}".strip(),
+                        "Page Match": "✅ Price visible on page" if matched else "⚠️ Price not found on page",
+                        "Context": "Checked formatted & unformatted price values"
+                    })
+                    if not matched:
+                        content_issues.append(issue(
+                            "Warning", T, p_field,
+                            f"Marked-up price '{cur} {raw_p}' was not found in visible page text",
+                            n_idx
+                        ))
+
+        # 3. AggregateRating Value & Review Count Check
+        if "AggregateRating" in n["types"]:
+            rv = to_float(d.get("ratingValue"))
+            if rv is not None:
+                sig = ("AggregateRating", "ratingValue", rv)
+                if sig not in seen:
+                    seen.add(sig)
+                    rv_candidates = {str(scalar(d.get("ratingValue"))).strip(), f"{rv:g}", f"{rv:.1f}"}
+                    matched_rv = any(re.search(rf"(?<!\d){re.escape(c)}(?!\d)", vis_raw) for c in rv_candidates if c)
+                    checks.append({
+                        "Entity": "AggregateRating",
+                        "Field": "ratingValue",
+                        "Schema Value": str(scalar(d.get("ratingValue"))),
+                        "Page Match": "✅ Rating score visible" if matched_rv else "⚠️ Rating score hidden/missing",
+                        "Context": "Google requires rating scores to be visibly displayed to users"
+                    })
+                    if not matched_rv:
+                        content_issues.append(issue(
+                            "Warning", "AggregateRating", "ratingValue",
+                            f"ratingValue '{scalar(d.get('ratingValue'))}' is not visibly displayed in page text",
+                            n_idx
+                        ))
+
+            for cnt_field in ("ratingCount", "reviewCount"):
+                cnt_val = to_float(d.get(cnt_field))
+                if cnt_val is not None:
+                    sig = ("AggregateRating", cnt_field, int(cnt_val))
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    cnt_candidates = {str(int(cnt_val)), f"{int(cnt_val):,}"}
+                    matched_cnt = any(re.search(rf"(?<!\d){re.escape(c)}(?!\d)", vis_raw) for c in cnt_candidates)
+                    checks.append({
+                        "Entity": "AggregateRating",
+                        "Field": cnt_field,
+                        "Schema Value": str(int(cnt_val)),
+                        "Page Match": "✅ Review count visible" if matched_cnt else "⚠️ Review count not found",
+                        "Context": "Checked exact and comma-formatted counts"
+                    })
+                    if not matched_cnt:
+                        content_issues.append(issue(
+                            "Warning", "AggregateRating", cnt_field,
+                            f"{cnt_field} '{int(cnt_val)}' does not appear in visible page text",
+                            n_idx
+                        ))
+
+    return checks, content_issues
+
+# =====================================================================
+# Validation: properties + values + @id reference integrity
+# =====================================================================
+def validate_node(n, nodes, id_index, page_url):
     d, T = n["data"], n["types"][0]
     n_idx = n["idx"]
     key = rule_key(n["types"])
@@ -327,6 +497,17 @@ def validate_node(n, nodes):
         if not has_value(d.get(p)):
             missing_rec.append(p)
             I.append(issue("Warning", T, p, f"Missing field '{p}' (Recommended)", n_idx))
+
+    # Check @id pointer integrity across graph properties
+    for k, v in d.items():
+        if k.startswith("@"):
+            continue
+        for item in as_list(v):
+            if is_id_reference_stub(item):
+                raw_id = str(item["@id"])
+                norm_id = normalize_id_ref(raw_id, page_url)
+                if norm_id not in id_index and raw_id not in id_index:
+                    I.append(issue("Warning", T, k, f"Unresolved @id reference '{raw_id}' in '{k}' (target entity not found on page)", n_idx))
 
     # URL-like values
     for p in ("url", "logo", "sameAs", "image"):
@@ -414,6 +595,7 @@ def find_duplicates(nodes):
 # --- Main Schema Inspection Engine ---
 def analyze_schema(html, url):
     soup = BeautifulSoup(html, 'html.parser')
+    page_ctx = extract_visible_page_context(soup)
     nodes, issues, raw_blocks = [], [], []
 
     for i, script in enumerate(soup.find_all('script', type='application/ld+json'), 1):
@@ -440,22 +622,41 @@ def analyze_schema(html, url):
     except Exception:
         pass
 
+    # Build @id index across all extracted nodes on the page
+    id_index = {}
+    id_map_rows = []
+    for n in nodes:
+        raw_id = scalar(n["data"].get("@id"))
+        if isinstance(raw_id, str) and raw_id.strip():
+            norm_id = normalize_id_ref(raw_id, url)
+            id_index[norm_id] = n
+            id_index[raw_id.strip()] = n
+            id_map_rows.append({
+                "@id": raw_id.strip(),
+                "Entity Type": ", ".join(n["types"]),
+                "Label / Name": str(scalar(n["data"].get("name") or n["data"].get("headline") or n["data"].get("url") or "—"))[:70],
+                "Source": n["source"]
+            })
+
     node_rows = []
     node_issues_map = {n["idx"]: [] for n in nodes}
 
     for n in nodes:
-        node_issues, mreq, mrec = validate_node(n, nodes)
+        node_issues, mreq, mrec = validate_node(n, nodes, id_index, url)
         issues.extend(node_issues)
         node_issues_map[n["idx"]].extend(node_issues)
 
-        # Build property-level key-value inspection list (like Google Rich Results Test)
         prop_details = []
         for k, v in n["data"].items():
             if has_value(v):
+                formatted_val = format_prop_preview(v, id_index, url)
+                status_tag = "⚠️ Unresolved @id" if formatted_val.startswith("⚠️ Unresolved @id") else (
+                    "🔗 Linked (@id)" if formatted_val.startswith("🔗 Resolved @id") else "✅ Present"
+                )
                 prop_details.append({
                     "Property": k,
-                    "Value": format_prop_preview(v),
-                    "Status": "✅ Present"
+                    "Value": formatted_val,
+                    "Status": status_tag
                 })
         for req_p in mreq:
             prop_details.append({
@@ -483,13 +684,20 @@ def analyze_schema(html, url):
             "Missing Recommended": ", ".join(mrec),
         })
 
+    # Run visible on-page content parity checks
+    content_checks, content_issues = check_visible_content_alignment(nodes, page_ctx, url)
+    issues.extend(content_issues)
+    for ci in content_issues:
+        if ci.get("node_idx") is not None and ci["node_idx"] in node_issues_map:
+            node_issues_map[ci["node_idx"]].append(ci)
+
     dup_issues = find_duplicates(nodes)
     issues.extend(dup_issues)
     for di in dup_issues:
         if di.get("node_idx") is not None and di["node_idx"] in node_issues_map:
             node_issues_map[di["node_idx"]].append(di)
 
-    # Compute descendant errors/warnings per node so parent items reflect child errors (just like Google RRT)
+    # Compute descendant errors/warnings per node
     children_map = {n["idx"]: [] for n in nodes}
     for n in nodes:
         if n["parent"] is not None and n["parent"] in children_map:
@@ -525,7 +733,6 @@ def analyze_schema(html, url):
                 "source": n["source"],
             })
 
-    # Clean internal node_idx from flat issue list for CSV/DataFrame display
     clean_issues = [{k: v for k, v in i.items() if k != "node_idx"} for i in issues]
 
     products = [n for n in nodes if PRODUCT_TYPES & set(n["types"])]
@@ -542,11 +749,14 @@ def analyze_schema(html, url):
         if len(ratings) > 1: rating_txt += f" +{len(ratings) - 1} more"
 
     types = sorted({t for n in nodes for t in n["types"]})
+    content_mismatches = sum(1 for c in content_checks if c["Page Match"].startswith("⚠️"))
+
     return {
         "types": types,
         "product": f"✅ Yes ({len(products)})" if products else "—",
         "rating": rating_txt,
         "dups": len(dup_issues),
+        "content_mismatches": content_mismatches,
         "errors": sum(1 for i in clean_issues if i["Severity"] == "Error"),
         "warnings": sum(1 for i in clean_issues if i["Severity"] == "Warning"),
         "issues": clean_issues,
@@ -555,6 +765,8 @@ def analyze_schema(html, url):
         "children_map": children_map,
         "rich_items": rich_items,
         "raw_blocks": raw_blocks,
+        "content_checks": content_checks,
+        "id_map_rows": id_map_rows,
     }
 
 def check_schema_robustly(url):
@@ -565,10 +777,10 @@ def check_schema_robustly(url):
         'Accept-Language': 'en-US,en;q=0.5'
     }
     base = {
-        "product": "—", "rating": "—", "dups": 0,
+        "product": "—", "rating": "—", "dups": 0, "content_mismatches": 0,
         "errors": 0, "warnings": 0, "issues": [],
         "nodes": [], "rich_nodes": [], "children_map": {},
-        "rich_items": [], "raw_blocks": []
+        "rich_items": [], "raw_blocks": [], "content_checks": [], "id_map_rows": []
     }
     try:
         response = scraper.get(url, headers=headers, timeout=15)
@@ -613,19 +825,16 @@ def render_entity_tree(node_idx, all_nodes, children_map, depth=0):
     header += f"  `[{n['source']}]`{count_tag}"
 
     with st.expander(header, expanded=(depth == 0)):
-        # Node-specific issues banner
         for iss in n.get("own_issues", []):
             if iss["Severity"] == "Error":
                 st.error(f"**Error (`{iss['Property']}`):** {iss['Message']}")
             else:
                 st.warning(f"**Warning (`{iss['Property']}`):** {iss['Message']}")
 
-        # Property Key-Value Table
         prop_df = pd.DataFrame(n.get("prop_details", []))
         if not prop_df.empty:
             st.dataframe(prop_df, use_container_width=True, hide_index=True)
 
-        # Render nested child entities recursively
         child_indices = children_map.get(node_idx, [])
         if child_indices:
             st.markdown("**Nested Entities:**")
@@ -654,7 +863,7 @@ def render_results(scan):
     n1, n2, n3, n4 = st.columns(4)
     n1.metric("Pages with Product", int(df["Product Schema"].str.startswith("✅").sum()))
     n2.metric("Pages with AggregateRating", int(df["AggregateRating"].str.startswith("✅").sum()))
-    n3.metric("Pages with Duplicates", int((df["Duplicate Schema"] > 0).sum()))
+    n3.metric("Pages with Content Mismatches", int((df["Content Mismatches"] > 0).sum()))
     n4.metric("Pages with Schema Errors", int((df["Errors"] > 0).sum()))
 
     st.markdown("<br>", unsafe_allow_html=True)
@@ -676,7 +885,9 @@ def render_results(scan):
 
         filter_col1, filter_col2 = st.columns([2, 1])
         url_search = filter_col1.text_input("Filter URLs", placeholder="Search path or slug (e.g., /services/ or /product/)...")
-        status_filter = filter_col2.selectbox("Filter by Status", ["All Pages", "✅ Valid Schema", "❌ Missing", "⚠️ Protected / Error"])
+        status_filter = filter_col2.selectbox("Filter by Status", [
+            "All Pages", "✅ Valid Schema", "❌ Missing", "⚠️ Content Mismatch", "⚠️ Protected / Error"
+        ])
 
         matched_pages = 0
         for _, row in df.iterrows():
@@ -688,58 +899,61 @@ def render_results(scan):
             if status_filter != "All Pages":
                 if status_filter == "⚠️ Protected / Error" and not page_status.startswith("⚠️"):
                     continue
-                elif status_filter != "⚠️ Protected / Error" and page_status != status_filter:
+                elif status_filter == "⚠️ Content Mismatch" and row["Content Mismatches"] == 0:
+                    continue
+                elif status_filter not in ("⚠️ Protected / Error", "⚠️ Content Mismatch") and page_status != status_filter:
                     continue
 
             matched_pages += 1
             page_data = details_map.get(page_url, {})
             err_cnt = row["Errors"]
             warn_cnt = row["Warnings"]
+            mismatch_cnt = row["Content Mismatches"]
             rich_items = page_data.get("rich_items", [])
             valid_rr_count = sum(1 for item in rich_items if item["errors"] == 0)
 
             badge_summary = (
                 f"{page_status}  |  Rich Items: {valid_rr_count}/{len(rich_items)} valid  |  "
-                f"Errors: {err_cnt}, Warnings: {warn_cnt}"
+                f"Errors: {err_cnt}, Warnings: {warn_cnt}, Content Mismatches: {mismatch_cnt}"
             )
 
             with st.expander(f"**{page_url}** — {badge_summary}", expanded=False):
-                # Top Action Bar (Live URL + Google Rich Results Test Link)
                 google_rrt_link = f"https://search.google.com/test/rich-results?url={quote(page_url, safe='')}"
                 top_l, top_r = st.columns([3, 1])
                 top_l.markdown(f"**Tested URL:** [{page_url}]({page_url})")
                 top_r.markdown(f"[🔗 Open in Google Rich Results Test]({google_rrt_link})")
 
-                # Summary Banner
                 if page_status == "❌ Missing":
                     st.error("No structured data items detected on this page.")
                 elif page_status.startswith("⚠️"):
                     st.warning(f"Page could not be audited: {row['Detected Types / Metadata']}")
                 else:
                     if err_cnt == 0 and warn_cnt == 0:
-                        st.success(f"✅ All {len(page_data.get('rich_nodes', []))} detected structured data items are valid.")
+                        st.success(f"✅ All {len(page_data.get('rich_nodes', []))} detected structured data items are valid and match visible page content.")
                     elif err_cnt == 0:
                         st.warning(f"⚠️ Valid with {warn_cnt} warning(s) across {len(page_data.get('rich_nodes', []))} detected item(s).")
                     else:
                         st.error(f"❌ {err_cnt} critical error(s) and {warn_cnt} warning(s) detected — invalid items are not eligible for Google Rich Results.")
 
-                # 1. Detected Rich Result Features (Google RRT Style Cards)
                 if rich_items:
                     st.markdown("##### 🏆 Eligible Google Rich Result Features")
                     rr_df = pd.DataFrame(rich_items)[["feature", "type", "name", "status", "errors", "warnings", "source"]]
                     rr_df.columns = ["Rich Result Feature", "Schema Type", "Entity Name", "Eligibility Status", "Errors", "Warnings", "Source"]
                     st.dataframe(rr_df, use_container_width=True, hide_index=True)
 
-                # 2. Sub-tabs for Entity Tree vs. Raw Code & Issues (Side-by-Side / Tabbed Inspector)
                 all_nodes = page_data.get("rich_nodes", [])
                 children_map = page_data.get("children_map", {})
                 raw_blocks = page_data.get("raw_blocks", [])
                 page_issues = page_data.get("issues", [])
+                content_checks = page_data.get("content_checks", [])
+                id_map_rows = page_data.get("id_map_rows", [])
 
                 if all_nodes or raw_blocks:
-                    sub_t1, sub_t2, sub_t3 = st.tabs([
+                    sub_t1, sub_t2, sub_t3, sub_t4, sub_t5 = st.tabs([
                         f"🌳 Detected Items & Properties ({len(all_nodes)})",
-                        f"📄 Source Code & Line Numbers ({len(raw_blocks)})",
+                        f"👁️ Visible Content Parity ({len(content_checks)})",
+                        f"🔗 @id Graph Nodes ({len(id_map_rows)})",
+                        f"📄 Source Code ({len(raw_blocks)})",
                         f"🚨 All Page Issues ({len(page_issues)})"
                     ])
 
@@ -751,11 +965,25 @@ def render_results(scan):
                             render_entity_tree(root_idx, all_nodes, children_map, depth=0)
 
                     with sub_t2:
+                        if content_checks:
+                            st.caption("Cross-checks schema names, prices, and ratings against visible HTML body text (excluding script/style tags).")
+                            st.dataframe(pd.DataFrame(content_checks), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No name, price, or rating fields present on this page to verify against visible text.")
+
+                    with sub_t3:
+                        if id_map_rows:
+                            st.caption("All entities indexed by @id on this page and available for cross-block linking:")
+                            st.dataframe(pd.DataFrame(id_map_rows), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No @id identifiers defined in this page's structured data.")
+
+                    with sub_t4:
                         for block in raw_blocks:
                             st.markdown(f"**{block['source']}**")
                             st.code(block["raw_text"], language="json", line_numbers=True)
 
-                    with sub_t3:
+                    with sub_t5:
                         if page_issues:
                             st.dataframe(pd.DataFrame(page_issues), use_container_width=True, hide_index=True)
                         else:
@@ -830,6 +1058,7 @@ if run_button:
                     "Product Schema": r["product"],
                     "AggregateRating": r["rating"],
                     "Duplicate Schema": r["dups"],
+                    "Content Mismatches": r["content_mismatches"],
                     "Errors": r["errors"],
                     "Warnings": r["warnings"],
                 })
