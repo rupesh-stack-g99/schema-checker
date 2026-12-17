@@ -4,29 +4,57 @@ from auditor import audit_html, fetch_html
 st.set_page_config(page_title="SEO Schema Auditor", page_icon="🔍", layout="wide")
 
 st.title("🔍 SEO Schema Markup Auditor")
-st.caption("Audit JSON-LD & Microdata for syntax errors, missing properties, duplicates, and rich-result risks.")
+st.caption(
+    "Audit JSON-LD & Microdata for syntax errors, missing properties, duplicates, and rich-result risks."
+)
+
+if "audit_report" not in st.session_state:
+    st.session_state.audit_report = None
 
 mode = st.radio("Input Source", ["Live URL", "Paste HTML"], horizontal=True)
 
-html_input = ""
-target_url = ""
-
 if mode == "Live URL":
-    target_url = st.text_input("Enter a page URL", placeholder="https://example.com/article")
-    run_btn = st.button("Audit URL", type="primary")
-    if run_btn and target_url:
-        with st.spinner("Fetching page and analyzing structured data..."):
-            try:
-                html_input, target_url = fetch_html(target_url.strip())
-            except Exception as exc:
-                st.error(f"Could not fetch URL: {exc}")
+    target_url = st.text_input(
+        "Enter a page URL",
+        placeholder="https://example.com/article",
+    )
+    if st.button("Audit URL", type="primary"):
+        clean_url = target_url.strip()
+        if not clean_url:
+            st.warning("Please enter a URL first.")
+        else:
+            if not clean_url.startswith(("http://", "https://")):
+                clean_url = f"https://{clean_url}"
+            with st.spinner("Fetching page and analyzing structured data..."):
+                try:
+                    html_content, final_url = fetch_html(clean_url)
+                    st.session_state.audit_report = audit_html(
+                        html_content, base_url=final_url
+                    )
+                except Exception as exc:
+                    st.error(f"Could not fetch URL: {exc}")
 else:
-    target_url = st.text_input("Optional page URL (for context)", placeholder="https://example.com")
-    html_input = st.text_area("Paste raw HTML", height=220)
-    run_btn = st.button("Audit HTML", type="primary")
+    context_url = st.text_input(
+        "Optional page URL (for context)",
+        placeholder="https://example.com",
+    )
+    pasted_html = st.text_area("Paste raw HTML", height=220)
+    if st.button("Audit HTML", type="primary"):
+        if not pasted_html.strip():
+            st.warning("Please paste some HTML before running the audit.")
+        else:
+            with st.spinner("Analyzing pasted HTML..."):
+                st.session_state.audit_report = audit_html(
+                    pasted_html, base_url=context_url.strip()
+                )
 
-if html_input:
-    report = audit_html(html_input, base_url=target_url)
+report = st.session_state.audit_report
+
+if report:
+    if report.get("url"):
+        st.caption(f"Audited URL: `{report['url']}`")
+    if report.get("page_title"):
+        st.caption(f"Page `<title>`: `{report['page_title']}`")
 
     errors = [i for i in report["issues"] if i["severity"] == "Error"]
     warnings = [i for i in report["issues"] if i["severity"] == "Warning"]
