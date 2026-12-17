@@ -21,6 +21,7 @@ try:
 except ImportError:
     PARSER = "html.parser"
 
+WORKERS = 6  # pages checked in parallel (fixed; lower it if a site blocks you)
 SKIP_EXT = (".svg", ".webp", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".ico", ".kml", ".xml", ".zip")
 _tls = threading.local()
 
@@ -131,10 +132,9 @@ def check(url):
 st.title("🔎 Schema Finder")
 st.caption("Finds every page in the sitemap and tells you which pages have schema and which don't (JSON-LD + Microdata).")
 
-c1, c2, c3 = st.columns([3, 1, 1])
+c1, c2 = st.columns([3, 1])
 domain = c1.text_input("Website", placeholder="example.com", label_visibility="collapsed")
-workers = c2.slider("Workers", 1, 12, 6, help="Higher = faster, but more chance of getting blocked")
-max_pages = c3.number_input("Max pages", 10, 5000, 500, step=50)
+max_pages = c2.number_input("Max pages", 10, 5000, 500, step=50)
 
 if st.button("🚀 Find Schema", type="primary", **STRETCH):
     if not domain.strip():
@@ -147,7 +147,7 @@ if st.button("🚀 Find Schema", type="primary", **STRETCH):
             st.warning("Only the homepage was found: no readable sitemap. Scanning the homepage only.")
         bar, note = st.progress(0), st.empty()
         results = {}
-        with ThreadPoolExecutor(max_workers=int(workers)) as ex:
+        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             futs = [ex.submit(check, u) for u in urls]
             for i, f in enumerate(as_completed(futs), 1):
                 u, status, info = f.result()
