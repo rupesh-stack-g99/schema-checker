@@ -1,168 +1,176 @@
+import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
+
+import cloudscraper
 import pandas as pd
 import streamlit as st
-from auditor import audit_html, crawl_website, fetch_html
+from bs4 import BeautifulSoup
 
-st.set_page_config(page_title="Whole-Site SEO Schema Auditor", page_icon="🕸️", layout="wide")
+st.set_page_config(page_title="Schema Finder", page_icon="🔎", layout="wide")
 
-st.title("🕸️ Whole-Site SEO Schema Auditor")
-st.caption(
-    "Crawl internal pages across a website—or audit a single page/HTML snippet—for JSON-LD & Microdata issues."
-)
+_v = tuple(int(x) for x in st.__version__.split(".")[:2] if x.isdigit())
+STRETCH = {"width": "stretch"} if _v >= (1, 50) else {"use_container_width": True}
 
-if "site_report" not in st.session_state:
-    st.session_state.site_report = None
+try:
+    import lxml  # noqa: F401
+    PARSER = "lxml"
+except ImportError:
+    PARSER = "html.parser"
 
-mode = st.radio(
-    "Audit Mode",
-    ["Entire Website (Crawler)", "Single Page URL", "Paste Raw HTML"],
-    horizontal=True,
-)
+SKIP_EXT = (".svg", ".webp", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".ico", ".kml", ".xml", ".zip")
+_tls = threading.local()
 
-if mode == "Entire Website (Crawler)":
-    c_url, c_pages, c_delay = st.columns([3, 1, 1])
-    with c_url:
-        start_url = st.text_input("Website Start URL", placeholder="https://example.com")
-    with c_pages:
-        max_pages = st.number_input("Max Pages", min_value=1, max_value=200, value=25, step=5)
-    with c_delay:
-        delay_seconds = st.number_input("Delay (sec)", min_value=0.0, max_value=3.0, value=0.2, step=0.1)
 
-    use_sitemap = st.checkbox("Also seed URLs from `/sitemap.xml` when available", value=True)
+def scraper():
+    if getattr(_tls, "s", None) is None:
+        _tls.s = cloudscraper.create_scraper()
+    return _tls.s
 
-    if st.button("Audit Entire Website", type="primary"):
-        clean_url = start_url.strip()
-        if not clean_url:
-            st.warning("Please enter a website URL first.")
+
+def normalize(domain):
+    d = domain.strip()
+    if not d.startswith(("http://", "https://")):
+        d = "https://" + d
+    p = urlparse(d)
+    return f"{p.scheme}://{p.netloc}/"
+
+
+def sitemap_urls(base, max_urls):
+    """Collect page URLs from robots.txt sitemaps + common sitemap files, following nested indexes."""
+    s = cloudscraper.create_scraper()
+    queue = []
+    try:
+        r = s.get(base + "robots.txt", timeout=10)
+        if r.status_code == 200:
+            queue += [l.split(":", 1)[1].strip() for l in r.text.splitlines() if l.lower().startswith("sitemap:")]
+    except Exception:
+        pass
+    queue += [base + f for f in ("sitemap.xml", "sitemap_index.xml", "page-sitemap.xml", "post-sitemap.xml", "product-sitemap.xml")]
+    seen, urls = set(), {base}
+    while queue and len(seen) < 60 and len(urls) < max_urls:
+        sm = queue.pop(0)
+        if sm in seen:
+            continue
+        seen.add(sm)
+        try:
+            r = s.get(sm, timeout=10)
+        except Exception:
+            continue
+        if r.status_code != 200:
+            continue
+        soup = BeautifulSoup(r.content, "xml")
+        locs = [t.text.strip() for t in soup.find_all("loc") if t.text.strip()]
+        if soup.find("sitemapindex"):
+            queue += [l for l in locs if l not in seen]
         else:
-            if not clean_url.startswith(("http://", "https://")):
-                clean_url = f"https://{clean_url}"
+            urls.update(u for u in locs if not u.lower().endswith(SKIP_EXT))
+    return sorted(urls)[:max_urls]
 
-            progress_bar = st.progress(0)
-            status_text = st.empty()
 
-            def update_progress(current_idx: int, total_cap: int, current_page: str) -> None:
-                pct = min(int((current_idx / max(total_cap, 1)) * 100), 100)
-                progress_bar.progress(pct)
-                status_text.caption(f"Auditing page {current_idx}/{total_cap}: `{current_page}`")
+def find_types(data, out):
+    if isinstance(data, list):
+        for i in data:
+            find_types(i, out)
+    elif isinstance(data, dict):
+        t = data.get("@type")
+        if isinstance(t, str):
+            out.add(t.split("/")[-1])
+        elif isinstance(t, list):
+            out.update(str(x).split("/")[-1] for x in t)
+        for v in data.values():
+            if isinstance(v, (dict, list)):
+                find_types(v, out)
 
-            with st.spinner("Crawling website and checking schema..."):
-                result = crawl_website(
-                    start_url=clean_url,
-                    max_pages=int(max_pages),
-                    delay_seconds=float(delay_seconds),
-                    use_sitemap=use_sitemap,
-                    progress_callback=update_progress,
-                )
-            progress_bar.progress(100)
-            status_text.caption(f"Completed crawl of {result['pages_audited']} page(s).")
-            st.session_state.site_report = result
 
-elif mode == "Single Page URL":
-    single_url = st.text_input("Enter Page URL", placeholder="https://example.com/blog/post")
-    if st.button("Audit Page", type="primary"):
-        clean_url = single_url.strip()
-        if not clean_url:
-            st.warning("Please enter a URL first.")
-        else:
-            if not clean_url.startswith(("http://", "https://")):
-                clean_url = f"https://{clean_url}"
-            with st.spinner("Fetching page and analyzing schema..."):
-                try:
-                    html_content, final_url, _ = fetch_html(clean_url)
-                    page_rep = audit_html(html_content, base_url=final_url)
-                    st.session_state.site_report = {
-                        "start_url": final_url,
-                        "pages_audited": 1,
-                        "pages": [page_rep],
-                        "issues": page_rep["issues"],
-                        "site_type_counts": page_rep["type_counts"],
-                    }
-                except Exception as exc:
-                    st.error(f"Could not fetch URL: {exc}")
+def detect_schema(html):
+    """Return (set_of_types, bad_json_ld_blocks)."""
+    soup = BeautifulSoup(html, PARSER)
+    types, bad = set(), 0
+    for sc in soup.find_all("script", type="application/ld+json"):
+        raw = (sc.string or sc.get_text() or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            try:
+                data = json.loads(re.sub(r",\s*([\]}])", r"\1", raw))
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+        find_types(data, types)
+    for tag in soup.find_all(attrs={"itemtype": True}):
+        types.update(x.split("/")[-1] for x in str(tag["itemtype"]).split())
+    return types, bad
 
-else:
-    ctx_url = st.text_input("Optional Page URL", placeholder="https://example.com")
-    raw_html = st.text_area("Paste Raw HTML", height=220)
-    if st.button("Audit HTML", type="primary"):
-        if not raw_html.strip():
-            st.warning("Please paste HTML first.")
-        else:
-            page_rep = audit_html(raw_html, base_url=ctx_url.strip() or "pasted-html")
-            st.session_state.site_report = {
-                "start_url": page_rep["url"],
-                "pages_audited": 1,
-                "pages": [page_rep],
-                "issues": page_rep["issues"],
-                "site_type_counts": page_rep["type_counts"],
-            }
 
-report = st.session_state.site_report
+def check(url):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
+    err = "Failed to fetch"
+    for attempt in range(2):
+        try:
+            r = scraper().get(url, headers=headers, timeout=15)
+            if r.status_code != 200:
+                return url, "⚠️ Error", f"HTTP {r.status_code}"
+            types, bad = detect_schema(r.text)
+            if types:
+                note = f" (+{bad} invalid JSON-LD block)" if bad else ""
+                return url, "✅ Found", ", ".join(sorted(types)) + note
+            return url, "❌ Missing", f"{bad} invalid JSON-LD block(s)" if bad else "No schema found"
+        except Exception as e:
+            _tls.s = None
+            err = str(e)[:80]
+            time.sleep(1)
+    return url, "⚠️ Error", err
 
-if report:
-    st.divider()
-    errors = [i for i in report["issues"] if i["severity"] == "Error"]
-    warnings = [i for i in report["issues"] if i["severity"] == "Warning"]
-    infos = [i for i in report["issues"] if i["severity"] == "Info"]
 
+st.title("🔎 Schema Finder")
+st.caption("Finds every page in the sitemap and tells you which pages have schema and which don't (JSON-LD + Microdata).")
+
+c1, c2, c3 = st.columns([3, 1, 1])
+domain = c1.text_input("Website", placeholder="example.com", label_visibility="collapsed")
+workers = c2.slider("Workers", 1, 12, 6, help="Higher = faster, but more chance of getting blocked")
+max_pages = c3.number_input("Max pages", 10, 5000, 500, step=50)
+
+if st.button("🚀 Find Schema", type="primary", **STRETCH):
+    if not domain.strip():
+        st.error("Enter a website first.")
+    else:
+        base = normalize(domain)
+        with st.spinner("Reading sitemap..."):
+            urls = sitemap_urls(base, int(max_pages))
+        if len(urls) <= 1:
+            st.warning("Only the homepage was found: no readable sitemap. Scanning the homepage only.")
+        bar, note = st.progress(0), st.empty()
+        results = {}
+        with ThreadPoolExecutor(max_workers=int(workers)) as ex:
+            futs = [ex.submit(check, u) for u in urls]
+            for i, f in enumerate(as_completed(futs), 1):
+                u, status, info = f.result()
+                results[u] = (status, info)
+                note.markdown(f"Checked **{i}/{len(urls)}**: `{u}`")
+                bar.progress(i / len(urls))
+        bar.empty(); note.empty()
+        st.session_state["finder"] = pd.DataFrame(
+            [{"URL": u, "Status": results[u][0], "Schema Types": results[u][1]} for u in urls])
+
+df = st.session_state.get("finder")
+if df is not None:
+    found = int((df["Status"] == "✅ Found").sum())
+    missing = int((df["Status"] == "❌ Missing").sum())
+    errors = int((df["Status"] == "⚠️ Error").sum())
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Pages Audited", report["pages_audited"])
-    m2.metric("Errors", len(errors))
-    m3.metric("Warnings", len(warnings))
-    m4.metric("Notes", len(infos))
+    m1.metric("Pages Checked", len(df))
+    m2.metric("Schema Found", found)
+    m3.metric("Schema Missing", missing)
+    m4.metric("Errors / Blocked", errors)
 
-    st.subheader("Site-Wide Detected Schema Types")
-    if report["site_type_counts"]:
-        st.json(report["site_type_counts"])
-    else:
-        st.info("No JSON-LD `@type` entities detected across audited pages.")
-
-    st.subheader("Site-Wide Audit Findings")
-    if report["issues"]:
-        sev_filter = st.multiselect(
-            "Filter by Severity",
-            ["Error", "Warning", "Info"],
-            default=["Error", "Warning", "Info"],
-        )
-        url_search = st.text_input("Filter findings by URL or issue text", placeholder="/product or Missing Property")
-
-        filtered_issues = [
-            i
-            for i in report["issues"]
-            if i["severity"] in sev_filter
-            and (
-                not url_search.strip()
-                or url_search.strip().lower() in i.get("url", "").lower()
-                or url_search.strip().lower() in i.get("type", "").lower()
-                or url_search.strip().lower() in i.get("message", "").lower()
-            )
-        ]
-
-        if filtered_issues:
-            df_issues = pd.DataFrame(filtered_issues)
-            st.dataframe(df_issues, use_container_width=True, hide_index=True)
-
-            csv_bytes = df_issues.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                label="Download Audit Report (CSV)",
-                data=csv_bytes,
-                file_name="schema_site_audit.csv",
-                mime="text/csv",
-            )
-        else:
-            st.info("No findings match your current filters.")
-    else:
-        st.success("No schema issues found across audited pages!")
-
-    with st.expander("Page-by-Page Breakdown"):
-        page_rows = [
-            {
-                "URL": p["url"],
-                "Title": p["page_title"],
-                "JSON-LD Scripts": p["jsonld_script_count"],
-                "Types": ", ".join(f"{k} ({v})" for k, v in p["type_counts"].items()),
-                "Issues": len(p["issues"]),
-            }
-            for p in report["pages"]
-        ]
-        if page_rows:
-            st.dataframe(pd.DataFrame(page_rows), use_container_width=True, hide_index=True)
+    show = st.radio("Show", ["All", "✅ Found", "❌ Missing", "⚠️ Error"], horizontal=True)
+    view = df if show == "All" else df[df["Status"] == show]
+    st.dataframe(view, hide_index=True, **STRETCH,
+                 column_config={"URL": st.column_config.LinkColumn("URL")})
+    st.download_button("📥 Download CSV", df.to_csv(index=False).encode("utf-8"), "schema_results.csv", "text/csv")
