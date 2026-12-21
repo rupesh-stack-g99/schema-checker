@@ -1,3 +1,4 @@
+
 import json
 import re
 import threading
@@ -5,172 +6,515 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
-import cloudscraper
 import pandas as pd
+import requests
 import streamlit as st
 from bs4 import BeautifulSoup
 
-st.set_page_config(page_title="Schema Finder", page_icon="🔎", layout="wide")
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
-_v = tuple(int(x) for x in st.__version__.split(".")[:2] if x.isdigit())
-STRETCH = {"width": "stretch"} if _v >= (1, 50) else {"use_container_width": True}
+st.set_page_config(
+    page_title="Schema Finder",
+    page_icon="🔎",
+    layout="wide"
+)
 
-try:
-    import lxml  # noqa: F401
-    PARSER = "lxml"
-except ImportError:
-    PARSER = "html.parser"
+WORKERS = 6
+TIMEOUT = 15
+MAX_SITEMAPS = 100
 
-WORKERS = 6  # pages checked in parallel (fixed; lower it if a site blocks you)
-SKIP_EXT = (".svg", ".webp", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".ico", ".kml", ".xml", ".zip")
+SKIP_EXT = (
+    ".svg", ".webp", ".pdf", ".jpg", ".jpeg",
+    ".png", ".gif", ".ico", ".kml", ".zip"
+)
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
 _tls = threading.local()
 
+# --------------------------------------------------
+# SESSION MANAGEMENT
+# --------------------------------------------------
 
-def scraper():
-    if getattr(_tls, "s", None) is None:
-        _tls.s = cloudscraper.create_scraper()
-    return _tls.s
+def get_session():
+    if not hasattr(_tls, "session"):
+        session = requests.Session()
+        session.headers.update({"User-Agent": USER_AGENT})
+        _tls.session = session
+    return _tls.session
 
+
+def fetch(url, timeout=TIMEOUT):
+    return get_session().get(
+        url,
+        timeout=timeout,
+        allow_redirects=True
+    )
+
+
+# --------------------------------------------------
+# URL NORMALIZATION
+# --------------------------------------------------
 
 def normalize(domain):
-    d = domain.strip()
-    if not d.startswith(("http://", "https://")):
-        d = "https://" + d
-    p = urlparse(d)
-    return f"{p.scheme}://{p.netloc}/"
+    domain = domain.strip()
 
+    if not domain.startswith(("http://", "https://")):
+        domain = "https://" + domain
+
+    parsed = urlparse(domain)
+
+    if not parsed.netloc:
+        raise ValueError("Please enter a valid website URL.")
+
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+# --------------------------------------------------
+# SITEMAP DISCOVERY
+# --------------------------------------------------
 
 def sitemap_urls(base, max_urls):
-    """Collect page URLs from robots.txt sitemaps + common sitemap files, following nested indexes."""
-    s = cloudscraper.create_scraper()
+
     queue = []
+    seen_sitemaps = set()
+    page_urls = {base}
+
+    # Read robots.txt
     try:
-        r = s.get(base + "robots.txt", timeout=10)
-        if r.status_code == 200:
-            queue += [l.split(":", 1)[1].strip() for l in r.text.splitlines() if l.lower().startswith("sitemap:")]
+        response = fetch(base + "robots.txt")
+
+        if response.status_code == 200:
+            for line in response.text.splitlines():
+                if line.lower().startswith("sitemap:"):
+                    sitemap = line.split(":", 1)[1].strip()
+                    if sitemap:
+                        queue.append(sitemap)
+
     except Exception:
         pass
-    queue += [base + f for f in ("sitemap.xml", "sitemap_index.xml", "page-sitemap.xml", "post-sitemap.xml", "product-sitemap.xml")]
-    seen, urls = set(), {base}
-    while queue and len(seen) < 60 and len(urls) < max_urls:
-        sm = queue.pop(0)
-        if sm in seen:
+
+    # Common sitemap locations
+    common_sitemaps = [
+        "sitemap.xml",
+        "sitemap_index.xml",
+        "wp-sitemap.xml",
+        "page-sitemap.xml",
+        "post-sitemap.xml",
+        "product-sitemap.xml",
+        "category-sitemap.xml"
+    ]
+
+    queue.extend(base + name for name in common_sitemaps)
+
+    # Process sitemap files
+    while queue and len(seen_sitemaps) < MAX_SITEMAPS:
+        sitemap = queue.pop(0)
+
+        if sitemap in seen_sitemaps:
             continue
-        seen.add(sm)
+
+        seen_sitemaps.add(sitemap)
+
         try:
-            r = s.get(sm, timeout=10)
+            response = fetch(sitemap)
+
+            if response.status_code != 200:
+                continue
+
+            soup = BeautifulSoup(response.content, "xml")
+
+            locations = [
+                loc.get_text(strip=True)
+                for loc in soup.find_all("loc")
+                if loc.get_text(strip=True)
+            ]
+
+            # Nested sitemap index
+            if soup.find("sitemapindex"):
+                queue.extend(
+                    loc for loc in locations
+                    if loc not in seen_sitemaps
+                )
+
+            # Normal URL sitemap
+            else:
+                for url in locations:
+
+                    if url.lower().split("?")[0].endswith(SKIP_EXT):
+                        continue
+
+                    page_urls.add(url)
+
+                    if len(page_urls) >= max_urls:
+                        break
+
         except Exception:
             continue
-        if r.status_code != 200:
-            continue
-        soup = BeautifulSoup(r.content, "xml")
-        locs = [t.text.strip() for t in soup.find_all("loc") if t.text.strip()]
-        if soup.find("sitemapindex"):
-            queue += [l for l in locs if l not in seen]
-        else:
-            urls.update(u for u in locs if not u.lower().endswith(SKIP_EXT))
-    return sorted(urls)[:max_urls]
+
+        if len(page_urls) >= max_urls:
+            break
+
+    return sorted(page_urls)[:max_urls]
 
 
-def find_types(data, out):
+# --------------------------------------------------
+# SCHEMA DETECTION
+# --------------------------------------------------
+
+def find_types(data, output):
+
     if isinstance(data, list):
-        for i in data:
-            find_types(i, out)
+
+        for item in data:
+            find_types(item, output)
+
     elif isinstance(data, dict):
-        t = data.get("@type")
-        if isinstance(t, str):
-            out.add(t.split("/")[-1])
-        elif isinstance(t, list):
-            out.update(str(x).split("/")[-1] for x in t)
-        for v in data.values():
-            if isinstance(v, (dict, list)):
-                find_types(v, out)
+
+        schema_type = data.get("@type")
+
+        if isinstance(schema_type, str):
+            output.add(schema_type.split("/")[-1])
+
+        elif isinstance(schema_type, list):
+            output.update(
+                str(item).split("/")[-1]
+                for item in schema_type
+            )
+
+        for value in data.values():
+
+            if isinstance(value, (dict, list)):
+                find_types(value, output)
 
 
 def detect_schema(html):
-    """Return (set_of_types, bad_json_ld_blocks)."""
-    soup = BeautifulSoup(html, PARSER)
-    types, bad = set(), 0
-    for sc in soup.find_all("script", type="application/ld+json"):
-        raw = (sc.string or sc.get_text() or "").strip()
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    types = set()
+    invalid_json = 0
+
+    # JSON-LD detection
+    for script in soup.find_all(
+        "script",
+        type="application/ld+json"
+    ):
+
+        raw = (
+            script.string or script.get_text() or ""
+        ).strip()
+
         if not raw:
             continue
+
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError:
-            try:
-                data = json.loads(re.sub(r",\s*([\]}])", r"\1", raw))
-            except json.JSONDecodeError:
-                bad += 1
-                continue
-        find_types(data, types)
-    for tag in soup.find_all(attrs={"itemtype": True}):
-        types.update(x.split("/")[-1] for x in str(tag["itemtype"]).split())
-    return types, bad
 
+        except json.JSONDecodeError:
+
+            try:
+                cleaned = re.sub(
+                    r",\s*([\]}])",
+                    r"\1",
+                    raw
+                )
+
+                data = json.loads(cleaned)
+
+            except json.JSONDecodeError:
+                invalid_json += 1
+                continue
+
+        find_types(data, types)
+
+    # Microdata detection
+    for tag in soup.find_all(attrs={"itemtype": True}):
+
+        itemtype = str(tag.get("itemtype", ""))
+
+        for value in itemtype.split():
+
+            types.add(value.rstrip("/").split("/")[-1])
+
+    return types, invalid_json
+
+
+# --------------------------------------------------
+# PAGE CHECKER
+# --------------------------------------------------
 
 def check(url):
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"}
-    err = "Failed to fetch"
-    for attempt in range(2):
-        try:
-            r = scraper().get(url, headers=headers, timeout=15)
-            if r.status_code != 200:
-                return url, "⚠️ Error", f"HTTP {r.status_code}"
-            types, bad = detect_schema(r.text)
-            if types:
-                note = f" (+{bad} invalid JSON-LD block)" if bad else ""
-                return url, "✅ Found", ", ".join(sorted(types)) + note
-            return url, "❌ Missing", f"{bad} invalid JSON-LD block(s)" if bad else "No schema found"
-        except Exception as e:
-            _tls.s = None
-            err = str(e)[:80]
-            time.sleep(1)
-    return url, "⚠️ Error", err
 
+    error = "Unable to fetch page"
+
+    for attempt in range(2):
+
+        try:
+
+            response = fetch(url)
+
+            if response.status_code != 200:
+
+                return (
+                    url,
+                    "⚠️ Error",
+                    f"HTTP {response.status_code}"
+                )
+
+            types, invalid = detect_schema(response.text)
+
+            if types:
+
+                info = ", ".join(sorted(types))
+
+                if invalid:
+                    info += f" (+{invalid} invalid JSON-LD block(s))"
+
+                return url, "✅ Found", info
+
+            if invalid:
+
+                return (
+                    url,
+                    "❌ Missing",
+                    f"No valid schema. {invalid} invalid JSON-LD block(s)"
+                )
+
+            return url, "❌ Missing", "No schema found"
+
+        except Exception as e:
+
+            error = str(e)[:120]
+
+            if hasattr(_tls, "session"):
+                _tls.session.close()
+                del _tls.session
+
+            if attempt == 0:
+                time.sleep(1)
+
+    return url, "⚠️ Error", error
+
+
+# --------------------------------------------------
+# MAIN APPLICATION
+# --------------------------------------------------
 
 st.title("🔎 Schema Finder")
-st.caption("Finds every page in the sitemap and tells you which pages have schema and which don't (JSON-LD + Microdata).")
 
-c1, c2 = st.columns([3, 1])
-domain = c1.text_input("Website", placeholder="example.com", label_visibility="collapsed")
-max_pages = c2.number_input("Max pages", 10, 5000, 500, step=50)
+st.caption(
+    "Scan website sitemap URLs and identify pages "
+    "with missing or existing structured data."
+)
 
-if st.button("🚀 Find Schema", type="primary", **STRETCH):
+st.divider()
+
+col1, col2 = st.columns([3, 1])
+
+with col1:
+    domain = st.text_input(
+        "Website URL",
+        placeholder="example.com"
+    )
+
+with col2:
+    max_pages = st.number_input(
+        "Maximum Pages",
+        min_value=10,
+        max_value=5000,
+        value=500,
+        step=50
+    )
+
+start = st.button(
+    "🚀 Find Schema",
+    type="primary",
+    use_container_width=True
+)
+
+# --------------------------------------------------
+# SCAN EXECUTION
+# --------------------------------------------------
+
+if start:
+
     if not domain.strip():
-        st.error("Enter a website first.")
+
+        st.error("Please enter a website URL.")
+
     else:
-        base = normalize(domain)
-        with st.spinner("Reading sitemap..."):
-            urls = sitemap_urls(base, int(max_pages))
-        if len(urls) <= 1:
-            st.warning("Only the homepage was found: no readable sitemap. Scanning the homepage only.")
-        bar, note = st.progress(0), st.empty()
-        results = {}
-        with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-            futs = [ex.submit(check, u) for u in urls]
-            for i, f in enumerate(as_completed(futs), 1):
-                u, status, info = f.result()
-                results[u] = (status, info)
-                note.markdown(f"Checked **{i}/{len(urls)}**: `{u}`")
-                bar.progress(i / len(urls))
-        bar.empty(); note.empty()
-        st.session_state["finder"] = pd.DataFrame(
-            [{"URL": u, "Status": results[u][0], "Schema Types": results[u][1]} for u in urls])
+
+        try:
+
+            base = normalize(domain)
+
+            with st.spinner("Discovering website sitemaps..."):
+
+                urls = sitemap_urls(base, int(max_pages))
+
+            if not urls:
+                st.error("No URLs could be discovered.")
+                st.stop()
+
+            if len(urls) == 1:
+
+                st.warning(
+                    "No readable sitemap was found. "
+                    "Only the homepage will be scanned."
+                )
+
+            st.info(f"Found {len(urls)} URLs to scan.")
+
+            progress = st.progress(0)
+            status_text = st.empty()
+
+            results = {}
+
+            with ThreadPoolExecutor(
+                max_workers=WORKERS
+            ) as executor:
+
+                futures = {
+                    executor.submit(check, url): url
+                    for url in urls
+                }
+
+                for i, future in enumerate(
+                    as_completed(futures), 1
+                ):
+
+                    try:
+                        url, status, info = future.result()
+
+                    except Exception as e:
+
+                        url = futures[future]
+                        status = "⚠️ Error"
+                        info = str(e)[:120]
+
+                    results[url] = {
+                        "URL": url,
+                        "Status": status,
+                        "Schema Types": info
+                    }
+
+                    status_text.markdown(
+                        f"**Checked {i}/{len(urls)}:** `{url}`"
+                    )
+
+                    progress.progress(i / len(urls))
+
+            progress.empty()
+            status_text.empty()
+
+            df = pd.DataFrame(
+                [results[url] for url in urls]
+            )
+
+            st.session_state["finder"] = df
+
+            st.success("Schema scanning completed!")
+
+        except Exception as e:
+
+            st.error(f"Scanning failed: {str(e)}")
+
+
+# --------------------------------------------------
+# RESULTS DASHBOARD
+# --------------------------------------------------
 
 df = st.session_state.get("finder")
-if df is not None:
-    found = int((df["Status"] == "✅ Found").sum())
-    missing = int((df["Status"] == "❌ Missing").sum())
-    errors = int((df["Status"] == "⚠️ Error").sum())
+
+if df is not None and not df.empty:
+
+    st.divider()
+
+    found = int(
+        (df["Status"] == "✅ Found").sum()
+    )
+
+    missing = int(
+        (df["Status"] == "❌ Missing").sum()
+    )
+
+    errors = int(
+        (df["Status"] == "⚠️ Error").sum()
+    )
+
+    total = len(df)
+
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Pages Checked", len(df))
+
+    m1.metric("Pages Checked", total)
     m2.metric("Schema Found", found)
     m3.metric("Schema Missing", missing)
     m4.metric("Errors / Blocked", errors)
 
-    show = st.radio("Show", ["All", "✅ Found", "❌ Missing", "⚠️ Error"], horizontal=True)
-    view = df if show == "All" else df[df["Status"] == show]
-    st.dataframe(view, hide_index=True, **STRETCH,
-                 column_config={"URL": st.column_config.LinkColumn("URL")})
-    st.download_button("📥 Download CSV", df.to_csv(index=False).encode("utf-8"), "schema_results.csv", "text/csv")
+    st.divider()
+
+    # Filters
+    show = st.radio(
+        "Filter Results",
+        [
+            "All",
+            "✅ Found",
+            "❌ Missing",
+            "⚠️ Error"
+        ],
+        horizontal=True
+    )
+
+    if show == "All":
+        view = df
+
+    else:
+        view = df[df["Status"] == show]
+
+    st.dataframe(
+        view,
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "URL": st.column_config.LinkColumn(
+                "Page URL"
+            ),
+            "Status": st.column_config.TextColumn(
+                "Status"
+            ),
+            "Schema Types": st.column_config.TextColumn(
+                "Detected Schema Types",
+                width="large"
+            )
+        }
+    )
+
+    # CSV Download
+    csv = df.to_csv(index=False).encode("utf-8-sig")
+
+    filename = (
+        urlparse(normalize(domain)).netloc
+        .replace(":", "_")
+        + "_schema_results.csv"
+    )
+
+    st.download_button(
+        "📥 Download Schema Report (CSV)",
+        data=csv,
+        file_name=filename,
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    st.caption(
+        "Note: This tool detects JSON-LD and Microdata. "
+        "It does not validate schema against Google's "
+        "Rich Results requirements."
+    )
