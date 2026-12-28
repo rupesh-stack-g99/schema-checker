@@ -1,520 +1,176 @@
-
-import json
-import re
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse
 
 import pandas as pd
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
 
-# --------------------------------------------------
-# PAGE CONFIGURATION
-# --------------------------------------------------
+PSI_URL = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
+CRUX_URL = "https://chromeuxreport.googleapis.com/v1/records:queryRecord"
 
-st.set_page_config(
-    page_title="Schema Finder",
-    page_icon="🔎",
-    layout="wide"
-)
+PSI_TIMEOUT = (10, 120)   # connect, read: a Lighthouse run is slow
+CRUX_TIMEOUT = (10, 30)
+ATTEMPTS = 4
+WORKERS = 4
 
-WORKERS = 6
-TIMEOUT = 15
-MAX_SITEMAPS = 100
-
-SKIP_EXT = (
-    ".svg", ".webp", ".pdf", ".jpg", ".jpeg",
-    ".png", ".gif", ".ico", ".kml", ".zip"
-)
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Safari/537.36"
-)
-
-_tls = threading.local()
-
-# --------------------------------------------------
-# SESSION MANAGEMENT
-# --------------------------------------------------
-
-def get_session():
-    if not hasattr(_tls, "session"):
-        session = requests.Session()
-        session.headers.update({"User-Agent": USER_AGENT})
-        _tls.session = session
-    return _tls.session
+_lock = threading.Lock()
+_next_slot = 0.0
 
 
-def fetch(url, timeout=TIMEOUT):
-    return get_session().get(
-        url,
-        timeout=timeout,
-        allow_redirects=True
-    )
+def throttle(gap=0.5):
+    """Space out request starts (about 120 per minute)."""
+    global _next_slot
+    with _lock:
+        now = time.monotonic()
+        wait = max(0.0, _next_slot - now)
+        _next_slot = max(now, _next_slot) + gap
+    time.sleep(wait)
 
 
-# --------------------------------------------------
-# URL NORMALIZATION
-# --------------------------------------------------
-
-def normalize(domain):
-    domain = domain.strip()
-
-    if not domain.startswith(("http://", "https://")):
-        domain = "https://" + domain
-
-    parsed = urlparse(domain)
-
-    if not parsed.netloc:
-        raise ValueError("Please enter a valid website URL.")
-
-    return f"{parsed.scheme}://{parsed.netloc}/"
-
-
-# --------------------------------------------------
-# SITEMAP DISCOVERY
-# --------------------------------------------------
-
-def sitemap_urls(base, max_urls):
-
-    queue = []
-    seen_sitemaps = set()
-    page_urls = {base}
-
-    # Read robots.txt
-    try:
-        response = fetch(base + "robots.txt")
-
-        if response.status_code == 200:
-            for line in response.text.splitlines():
-                if line.lower().startswith("sitemap:"):
-                    sitemap = line.split(":", 1)[1].strip()
-                    if sitemap:
-                        queue.append(sitemap)
-
-    except Exception:
-        pass
-
-    # Common sitemap locations
-    common_sitemaps = [
-        "sitemap.xml",
-        "sitemap_index.xml",
-        "wp-sitemap.xml",
-        "page-sitemap.xml",
-        "post-sitemap.xml",
-        "product-sitemap.xml",
-        "category-sitemap.xml"
-    ]
-
-    queue.extend(base + name for name in common_sitemaps)
-
-    # Process sitemap files
-    while queue and len(seen_sitemaps) < MAX_SITEMAPS:
-        sitemap = queue.pop(0)
-
-        if sitemap in seen_sitemaps:
-            continue
-
-        seen_sitemaps.add(sitemap)
-
+def call(method, url, key, timeout, **kwargs):
+    """Request with retries on timeouts, 429 and 5xx."""
+    error = "Unknown error"
+    for attempt in range(ATTEMPTS):
+        throttle()
         try:
-            response = fetch(sitemap)
-
-            if response.status_code != 200:
-                continue
-
-            soup = BeautifulSoup(response.content, "xml")
-
-            locations = [
-                loc.get_text(strip=True)
-                for loc in soup.find_all("loc")
-                if loc.get_text(strip=True)
-            ]
-
-            # Nested sitemap index
-            if soup.find("sitemapindex"):
-                queue.extend(
-                    loc for loc in locations
-                    if loc not in seen_sitemaps
-                )
-
-            # Normal URL sitemap
-            else:
-                for url in locations:
-
-                    if url.lower().split("?")[0].endswith(SKIP_EXT):
-                        continue
-
-                    page_urls.add(url)
-
-                    if len(page_urls) >= max_urls:
-                        break
-
-        except Exception:
-            continue
-
-        if len(page_urls) >= max_urls:
-            break
-
-    return sorted(page_urls)[:max_urls]
-
-
-# --------------------------------------------------
-# SCHEMA DETECTION
-# --------------------------------------------------
-
-def find_types(data, output):
-
-    if isinstance(data, list):
-
-        for item in data:
-            find_types(item, output)
-
-    elif isinstance(data, dict):
-
-        schema_type = data.get("@type")
-
-        if isinstance(schema_type, str):
-            output.add(schema_type.split("/")[-1])
-
-        elif isinstance(schema_type, list):
-            output.update(
-                str(item).split("/")[-1]
-                for item in schema_type
+            r = requests.request(
+                method, url, timeout=timeout,
+                headers={"X-Goog-Api-Key": key}, **kwargs
             )
-
-        for value in data.values():
-
-            if isinstance(value, (dict, list)):
-                find_types(value, output)
-
-
-def detect_schema(html):
-
-    soup = BeautifulSoup(html, "html.parser")
-
-    types = set()
-    invalid_json = 0
-
-    # JSON-LD detection
-    for script in soup.find_all(
-        "script",
-        type="application/ld+json"
-    ):
-
-        raw = (
-            script.string or script.get_text() or ""
-        ).strip()
-
-        if not raw:
-            continue
-
-        try:
-            data = json.loads(raw)
-
-        except json.JSONDecodeError:
-
+            if r.status_code in (200, 404):
+                return r
             try:
-                cleaned = re.sub(
-                    r",\s*([\]}])",
-                    r"\1",
-                    raw
-                )
-
-                data = json.loads(cleaned)
-
-            except json.JSONDecodeError:
-                invalid_json += 1
-                continue
-
-        find_types(data, types)
-
-    # Microdata detection
-    for tag in soup.find_all(attrs={"itemtype": True}):
-
-        itemtype = str(tag.get("itemtype", ""))
-
-        for value in itemtype.split():
-
-            types.add(value.rstrip("/").split("/")[-1])
-
-    return types, invalid_json
+                error = f"HTTP {r.status_code}: {r.json()['error']['message'][:150]}"
+            except Exception:
+                error = f"HTTP {r.status_code}"
+            if r.status_code != 429 and r.status_code < 500:
+                break  # bad key or bad URL: retrying will not help
+        except requests.Timeout:
+            error = "Timed out"
+        except requests.RequestException as e:
+            error = type(e).__name__
+        if attempt < ATTEMPTS - 1:
+            time.sleep(2 ** attempt * 2 + random.random())
+    raise RuntimeError(error)
 
 
-# --------------------------------------------------
-# PAGE CHECKER
-# --------------------------------------------------
+def field_data(url, key, device):
+    """Real-user Core Web Vitals (75th percentile) from the CrUX API."""
+    r = call("POST", CRUX_URL, key, CRUX_TIMEOUT, json={
+        "url": url,
+        "formFactor": "PHONE" if device == "mobile" else "DESKTOP",
+    })
+    if r.status_code == 404:
+        return {"Field status": "No real-user data"}
 
-def check(url):
+    metrics = r.json()["record"]["metrics"]
 
-    error = "Unable to fetch page"
+    def p75(name):
+        return metrics.get(name, {}).get("percentiles", {}).get("p75")
 
-    for attempt in range(2):
+    lcp = p75("largest_contentful_paint")
+    inp = p75("interaction_to_next_paint")
+    cls = p75("cumulative_layout_shift")
 
-        try:
-
-            response = fetch(url)
-
-            if response.status_code != 200:
-
-                return (
-                    url,
-                    "⚠️ Error",
-                    f"HTTP {response.status_code}"
-                )
-
-            types, invalid = detect_schema(response.text)
-
-            if types:
-
-                info = ", ".join(sorted(types))
-
-                if invalid:
-                    info += f" (+{invalid} invalid JSON-LD block(s))"
-
-                return url, "✅ Found", info
-
-            if invalid:
-
-                return (
-                    url,
-                    "❌ Missing",
-                    f"No valid schema. {invalid} invalid JSON-LD block(s)"
-                )
-
-            return url, "❌ Missing", "No schema found"
-
-        except Exception as e:
-
-            error = str(e)[:120]
-
-            if hasattr(_tls, "session"):
-                _tls.session.close()
-                del _tls.session
-
-            if attempt == 0:
-                time.sleep(1)
-
-    return url, "⚠️ Error", error
-
-
-# --------------------------------------------------
-# MAIN APPLICATION
-# --------------------------------------------------
-
-st.title("🔎 Schema Finder")
-
-st.caption(
-    "Scan website sitemap URLs and identify pages "
-    "with missing or existing structured data."
-)
-
-st.divider()
-
-col1, col2 = st.columns([3, 1])
-
-with col1:
-    domain = st.text_input(
-        "Website URL",
-        placeholder="example.com"
-    )
-
-with col2:
-    max_pages = st.number_input(
-        "Maximum Pages",
-        min_value=10,
-        max_value=5000,
-        value=500,
-        step=50
-    )
-
-start = st.button(
-    "🚀 Find Schema",
-    type="primary",
-    use_container_width=True
-)
-
-# --------------------------------------------------
-# SCAN EXECUTION
-# --------------------------------------------------
-
-if start:
-
-    if not domain.strip():
-
-        st.error("Please enter a website URL.")
-
+    checks = [
+        float(value) <= limit
+        for value, limit in ((lcp, 2500), (inp, 200), (cls, 0.1))
+        if value is not None
+    ]
+    if lcp is None or cls is None:
+        verdict = "Not enough data"
     else:
+        verdict = "Passed" if all(checks) else "Failed"
 
+    return {"Field status": verdict, "LCP (ms)": lcp,
+            "INP (ms)": inp, "CLS": cls}
+
+
+def lab_data(url, key, device):
+    """Lighthouse lab test from the PageSpeed Insights API."""
+    r = call("GET", PSI_URL, key, PSI_TIMEOUT, params={
+        "url": url, "strategy": device, "category": "performance",
+    })
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+
+    result = r.json()["lighthouseResult"]
+    audits = result["audits"]
+    score = result["categories"]["performance"]["score"]
+
+    def value(name):
+        number = audits.get(name, {}).get("numericValue")
+        return None if number is None else round(number, 3)
+
+    return {
+        "Lab score": None if score is None else round(score * 100),
+        "Lab LCP (ms)": value("largest-contentful-paint"),
+        "Lab CLS": value("cumulative-layout-shift"),
+        "Lab TBT (ms)": value("total-blocking-time"),
+    }
+
+
+def check_page(url, key, device, with_lab):
+    row = {"URL": url, "Error": ""}
+    errors = []
+    try:
+        row.update(field_data(url, key, device))
+    except Exception as e:
+        errors.append(f"Field: {e}")
+    if with_lab:
         try:
+            row.update(lab_data(url, key, device))
+        except Exception as e:
+            errors.append(f"Lab: {e}")
+    row["Error"] = " | ".join(errors)
+    return row
 
-            base = normalize(domain)
 
-            with st.spinner("Discovering website sitemaps..."):
+def render_cwv(urls):
+    st.divider()
+    st.subheader("⚡ Core Web Vitals")
 
-                urls = sitemap_urls(base, int(max_pages))
+    key = st.text_input("Google API key", type="password")
+    device = st.selectbox("Device", ["mobile", "desktop"])
+    with_lab = st.checkbox("Also run Lighthouse lab test (slow)")
+    limit = st.number_input(
+        "Pages to check", min_value=1, max_value=len(urls),
+        value=min(25, len(urls))
+    )
 
-            if not urls:
-                st.error("No URLs could be discovered.")
-                st.stop()
+    # Finished rows are kept, so a second click only does what is left
+    store = st.session_state.setdefault("cwv", {})
+    selected = urls[:int(limit)]
+    ids = {u: (u, device, with_lab) for u in selected}
 
-            if len(urls) == 1:
-
-                st.warning(
-                    "No readable sitemap was found. "
-                    "Only the homepage will be scanned."
-                )
-
-            st.info(f"Found {len(urls)} URLs to scan.")
-
-            progress = st.progress(0)
-            status_text = st.empty()
-
-            results = {}
-
-            with ThreadPoolExecutor(
-                max_workers=WORKERS
-            ) as executor:
-
-                futures = {
-                    executor.submit(check, url): url
-                    for url in urls
-                }
-
-                for i, future in enumerate(
-                    as_completed(futures), 1
-                ):
-
-                    try:
-                        url, status, info = future.result()
-
-                    except Exception as e:
-
-                        url = futures[future]
-                        status = "⚠️ Error"
-                        info = str(e)[:120]
-
-                    results[url] = {
-                        "URL": url,
-                        "Status": status,
-                        "Schema Types": info
+    if st.button("Check / retry failed"):
+        if not key:
+            st.error("Enter an API key.")
+        else:
+            todo = [u for u in selected
+                    if ids[u] not in store or store[ids[u]]["Error"]]
+            if todo:
+                progress = st.progress(0)
+                with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                    futures = {
+                        pool.submit(check_page, u, key, device, with_lab): u
+                        for u in todo
                     }
+                    for i, future in enumerate(as_completed(futures), 1):
+                        store[ids[futures[future]]] = future.result()
+                        progress.progress(i / len(todo))
+                progress.empty()
 
-                    status_text.markdown(
-                        f"**Checked {i}/{len(urls)}:** `{url}`"
-                    )
-
-                    progress.progress(i / len(urls))
-
-            progress.empty()
-            status_text.empty()
-
-            df = pd.DataFrame(
-                [results[url] for url in urls]
-            )
-
-            st.session_state["finder"] = df
-
-            st.success("Schema scanning completed!")
-
-        except Exception as e:
-
-            st.error(f"Scanning failed: {str(e)}")
-
-
-# --------------------------------------------------
-# RESULTS DASHBOARD
-# --------------------------------------------------
-
-df = st.session_state.get("finder")
-
-if df is not None and not df.empty:
-
-    st.divider()
-
-    found = int(
-        (df["Status"] == "✅ Found").sum()
-    )
-
-    missing = int(
-        (df["Status"] == "❌ Missing").sum()
-    )
-
-    errors = int(
-        (df["Status"] == "⚠️ Error").sum()
-    )
-
-    total = len(df)
-
-    m1, m2, m3, m4 = st.columns(4)
-
-    m1.metric("Pages Checked", total)
-    m2.metric("Schema Found", found)
-    m3.metric("Schema Missing", missing)
-    m4.metric("Errors / Blocked", errors)
-
-    st.divider()
-
-    # Filters
-    show = st.radio(
-        "Filter Results",
-        [
-            "All",
-            "✅ Found",
-            "❌ Missing",
-            "⚠️ Error"
-        ],
-        horizontal=True
-    )
-
-    if show == "All":
-        view = df
-
-    else:
-        view = df[df["Status"] == show]
-
-    st.dataframe(
-        view,
-        hide_index=True,
-        use_container_width=True,
-        column_config={
-            "URL": st.column_config.LinkColumn(
-                "Page URL"
-            ),
-            "Status": st.column_config.TextColumn(
-                "Status"
-            ),
-            "Schema Types": st.column_config.TextColumn(
-                "Detected Schema Types",
-                width="large"
-            )
-        }
-    )
-
-    # CSV Download
-    csv = df.to_csv(index=False).encode("utf-8-sig")
-
-    filename = (
-        urlparse(normalize(domain)).netloc
-        .replace(":", "_")
-        + "_schema_results.csv"
-    )
-
-    st.download_button(
-        "📥 Download Schema Report (CSV)",
-        data=csv,
-        file_name=filename,
-        mime="text/csv",
-        use_container_width=True
-    )
-
-    st.caption(
-        "Note: This tool detects JSON-LD and Microdata. "
-        "It does not validate schema against Google's "
-        "Rich Results requirements."
-    )
+    rows = [store[ids[u]] for u in selected if ids[u] in store]
+    if rows:
+        table = pd.DataFrame(rows)
+        failed = int((table["Error"] != "").sum())
+        st.write(f"Checked {len(rows)}, with errors: {failed}")
+        st.dataframe(table, hide_index=True, use_container_width=True)
+        st.download_button(
+            "📥 Download CWV CSV",
+            table.to_csv(index=False).encode("utf-8-sig"),
+            "cwv_results.csv", "text/csv"
+        )
